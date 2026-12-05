@@ -14,8 +14,10 @@
        - AMD FidelityFX SDK v2.3.0 / FSR 4.1.2 (GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
        - Optional NVIDIA DLSS (-WithDlss, NVIDIA/DLSS)
     4. Stages launchers (`scripts\package\*`), `ReLarpory.exe`, `shader-replace\*`,
-       and runtime DLLs into `dist\ReLarpory\` (or `-OutDir`). Existing user
-       `options.ini`, `game-dir.txt`, `cache\`, `data\`, and `logs\` are preserved.
+       and runtime DLLs into `..\ReLarpory-standalone\` (a sibling folder outside
+       the git repository so `ReLarpory.exe`'s `.larp-root` guard allows `cache\`
+       and `data\`), or `-OutDir`. Existing user `options.ini`, `game-dir.txt`,
+       `cache\`, `data\`, and `logs\` are preserved.
 
 .EXAMPLE
     .\scripts\build-standalone.ps1
@@ -35,7 +37,8 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $OutDir) {
-    $OutDir = Join-Path $repoRoot 'dist\ReLarpory'
+    # Place outside the git repo (.larp-root refuses caches/data inside the source tree).
+    $OutDir = Join-Path (Split-Path -Parent $repoRoot) 'ReLarpory-standalone'
 }
 $depsCache = Join-Path $repoRoot 'target\runtime-deps'
 $toolsDir  = Join-Path $repoRoot 'target\tools'

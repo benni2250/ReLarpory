@@ -52,14 +52,14 @@ cd ReLarpory
 `build.cmd` ([`scripts/build-standalone.ps1`](scripts/build-standalone.ps1)) automatically:
 1. Locates or downloads Microsoft `dxc.exe` and builds `ReLarpory.exe` + all compiled replacement shaders (`shaders\replace\*.hlsl` → `bin\shader-replace\*.dxil`).
 2. Fetches and caches the official public runtime redistributables into `target\runtime-deps\` (**DirectX 12 Agility SDK 1.620.2**, **SDL3 3.4.20**, **AMD FidelityFX SDK / FSR 4.1.2**; pass `-WithDlss` for NVIDIA DLSS, `-Zip` to also create a standalone zip).
-3. Outputs a complete, ready-to-run folder in **`dist\ReLarpory\`**.
+3. Outputs a complete, ready-to-run folder in **`..\ReLarpory-standalone\`** (next to the cloned repo, outside `.larp-root` so `cache\` and `data\` work immediately).
 
 ---
 
 ## 5-Step Quick Start
 
-1. **Build standalone** with `.\build.cmd` (produces `dist\ReLarpory\`) — or if you already have an existing Larp folder, place [**`bin/ReLarpory.exe`**](bin/ReLarpory.exe) in its `bin\` folder.
-2. **Run `dist\ReLarpory\configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
+1. **Build standalone** with `.\build.cmd` (produces `..\ReLarpory-standalone\`) — or if you already have an existing Larp folder, place [**`bin/ReLarpory.exe`**](bin/ReLarpory.exe) in its `bin\` folder.
+2. **Run `..\ReLarpory-standalone\configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
 3. **NVIDIA GPUs — Set Shader Heap once** (open **Windows PowerShell as Administrator** and paste one line):
    ```powershell
    & "C:\path\to\ReLarpory\bin\ReLarpory.exe" nv-profile --mb 2048
