@@ -1521,14 +1521,26 @@ fn create() -> windows::core::Result<Host> {
             .is_ok()
             && o4.Native16BitShaderOpsSupported.as_bool();
         larp_shader::emit::set_host_native_fp16(native_fp16_hw);
+        // AMD RDNA 2 under Windows, by what its driver lacks: byte offset views
+        // (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see `crate::byteviews`).
+        let rdna2 = is_amd && {
+            let mut options = [0i32; 4];
+            device
+                .CheckFeatureSupport(D3D12_FEATURE(65), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
+                .is_err()
+                || options[1] == 0
+        };
+        larp_shader::emit::set_host_rdna2(rdna2);
         if is_amd {
             tracing::info!(
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
+                rdna2,
+                heap_first_lane = larp_shader::emit::heap_first_lane(),
                 rdna_float = larp_shader::emit::rdna_float(),
                 fast_math = format_args!("{:#x}", larp_shader::emit::fast_math()),
                 native_fp16 = larp_shader::emit::native_fp16(),
                 smart_barrier = larp_shader::emit::smart_barrier(),
-                "host device: AMD GPU detected (RDNA native shader codegen active)"
+                "host device: AMD GPU detected (RDNA native shader codegen and AMD workarounds active)"
             );
         }
         tracing::info!("host device: D3D12 device made");

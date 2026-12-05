@@ -78,6 +78,7 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::bvh_fences_enabled()),
             u8::from(larp_shader::emit::host_amd()),
             u8::from(larp_shader::emit::host_native_fp16()),
+            u8::from(larp_shader::emit::heap_first_lane()),
             larp_shader::emit::rdna_float() as u8,
             larp_shader::emit::fast_math(),
             u8::from(larp_shader::emit::native_fp16()),
