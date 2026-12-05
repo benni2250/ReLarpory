@@ -844,6 +844,32 @@ pub(crate) fn retire_submitted<T: 'static>(object: T) {
         .push(RetiredEntry { frame: u64::MAX, stamp: started, object: Retired(Box::new(object)) });
 }
 
+/// Background reaper channel so heavy COM `Release()` drops of completed
+/// uploads/shadows do not stall `larp-relay` or `Host::submit`.
+fn reaper_tx() -> Option<&'static std::sync::mpsc::Sender<Vec<RetiredEntry>>> {
+    static TX: OnceLock<Option<std::sync::mpsc::Sender<Vec<RetiredEntry>>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<RetiredEntry>>();
+        std::thread::Builder::new()
+            .name("larp-reaper".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                while let Ok(batch) = rx.recv() {
+                    drop(batch);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    })
+    .as_ref()
+}
+
 /// Advances two-stage retirements whose frame wait has elapsed and drops what
 /// waited for submissions up to `finished`.
 fn bury(finished: u64) {
@@ -867,7 +893,15 @@ fn bury_at(frame: u64, started: u64, finished: u64) {
         *retired = keep;
         done
     };
-    drop(done);
+    if done.is_empty() {
+        return;
+    }
+    if crate::perf_flags::opt_release_held()
+        && let Some(tx) = reaper_tx()
+        && tx.send(done).is_ok()
+    {
+        return;
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
