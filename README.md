@@ -34,16 +34,16 @@ Both the **untouched original `larp` release (`1c2a608`)** and our **Community E
 
 | Version | Branch / Release | Direct Source ZIP |
 |---|---|---|
-| **Enhanced Fork (Recommended)** | [`main`](https://github.com/gamingwithhomie/larp/tree/main) / [**Latest Release**](https://github.com/gamingwithhomie/larp/releases/latest) | [Download Enhanced Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/heads/main.zip) |
-| **Original Stock `larp` (`1c2a608`)** | [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) / [`v1c2a608-stock-original`](https://github.com/gamingwithhomie/larp/releases/tag/v1c2a608-stock-original) | [Download Stock Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/tags/v1c2a608-stock-original.zip) |
+| **ReLarpory (Recommended)** | [`main`](https://github.com/benni2250/ReLarpory/tree/main) / [**Prebuilt `bin/larp.exe`**](bin/larp.exe) | [Download Source (.zip)](https://github.com/benni2250/ReLarpory/archive/refs/heads/main.zip) |
+| **Upstream `larp-amd`** | [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) | — |
 
 ---
 
 ## 5-Step Quick Start
 
-> **Important:** Do **not** run `larp.exe` in an empty folder! You need the full Larp runtime folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`), then replace **`Larp\bin\larp.exe`** with the binary from [**Releases**](https://github.com/gamingwithhomie/larp/releases/latest).
+> **Important:** Do **not** run `larp.exe` in an empty folder! You need the full Larp runtime folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`), then replace **`Larp\bin\larp.exe`** with the prebuilt [**`bin/larp.exe`**](bin/larp.exe) included in this repository (or build it from source with `cargo build --release -p larp`).
 
-1. **Extract base Larp package** and replace `Larp\bin\larp.exe` with the latest Enhanced `larp.exe`.
+1. **Extract base Larp package** and replace `Larp\bin\larp.exe` with [**`bin/larp.exe`**](bin/larp.exe) from this repo.
 2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
 3. **NVIDIA GPUs — Set Shader Heap once** (open **Windows PowerShell as Administrator** and paste one line):
    ```powershell
@@ -62,14 +62,14 @@ Both the **untouched original `larp` release (`1c2a608`)** and our **Community E
 | Symptom / Error | Cause & Fix |
 |---|---|
 | **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
-| **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | **AMD `amdxc64` shader compiler crash.** Replace `Larp\bin\larp.exe` with [**v2+**](https://github.com/gamingwithhomie/larp/releases/latest) AND **delete the entire `Larp\cache` folder** before launching so broken cached DXIL is rebuilt. |
+| **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | **AMD `amdxc64` shader compiler crash.** Replace `Larp\bin\larp.exe` with [**`bin/larp.exe`**](bin/larp.exe) AND **delete the entire `Larp\cache` folder** before launching so broken cached DXIL is rebuilt. |
 | **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, and set `stream_budget = 2000` in `options.ini`. |
 | **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists — some repacks omit the `graphics\` subfolder. |
-| **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in [v4+](https://github.com/gamingwithhomie/larp/releases/latest)** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720` now launch cleanly via legacy UI layout + 2 MiB-aligned UI pool sizing). On older builds, delete `resolution = ...` from `settings.ini`. |
+| **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in this build** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`, plus ultrawide `2560x1080`, `3440x1440`, `3840x1600`, `5120x1440`). On older builds, delete `resolution = ...` from `settings.ini`. |
 | **`Error: no replacement shaders: none of these folders exists`** | You ran `larp.exe` outside the full Larp package. Place `larp.exe` inside **`Larp\bin\`** next to `shader-replace\`, `dlss\`, and `fsr\`, and launch via `series-s.cmd` / `series-x.cmd`. |
 | **Keyboard / Mouse / Controller doesn't respond at startup** | Wait for the pipeline compilation bar at the top of the screen to finish! For DualSense/controllers, also **close Steam and DS4Windows** so they don't hijack the controller. |
 | **Where is `controls.ini`? / How to transfer Darner saves?** | `controls.ini` is optional — copy [`docs/controls.example.ini`](docs/controls.example.ini) to `Larp\controls.ini` to customize keys. For saves, copy **both** `saves\` and `storage\` into `Larp\data\7952987A\` ([guide](docs/setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp)). |
-| **Missing voice audio on phone calls** | **Fixed in [v5+](https://github.com/gamingwithhomie/larp/releases/latest)** — ported `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). Update `Larp\bin\larp.exe` to the latest release. |
+| **Missing voice audio on phone calls** | **Fixed in this build** — ported `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). Update `Larp\bin\larp.exe` to [**`bin/larp.exe`**](bin/larp.exe). |
 
 ---
 
@@ -81,7 +81,7 @@ If you hit an issue not covered above, generate a sanitized log archive (your **
 & "C:\path\to\Larp\bin\larp.exe" zip-logs
 ```
 
-Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/gamingwithhomie/larp/issues)**.
+Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/benni2250/ReLarpory/issues)**.
 
 ---
 
