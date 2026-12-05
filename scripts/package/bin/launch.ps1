@@ -84,7 +84,9 @@ if (-not $Intro) { $args_ += '-skipToIIS' }
 Write-Host "game: $title, as an Xbox Series $(if ($SeriesS) { 'S' } else { 'X' })"
 Write-Host "options.ini: $($opt['frame_rate']) frames a second, stream budget $($opt['stream_budget'])"
 Write-Host "log:  $log"
-$p = Start-Process -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -NoNewWindow -PassThru `
+$exe = Join-Path $bin 'ReLarpory.exe'
+if (-not (Test-Path $exe)) { $exe = Join-Path $bin 'larp.exe' }
+$p = Start-Process -FilePath $exe -ArgumentList $args_ -NoNewWindow -PassThru `
     -RedirectStandardOutput $log -RedirectStandardError "$log.err"
 $null = $p.Handle
 $p.WaitForExit()

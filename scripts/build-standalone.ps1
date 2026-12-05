@@ -6,14 +6,14 @@
 .DESCRIPTION
     1. Ensures dxc.exe is available (Windows SDK, PATH, or auto-fetched from
        Microsoft DirectXShaderCompiler) so cargo compiles shaders\replace\*.hlsl.
-    2. Builds `larp.exe` in release mode (`cargo build --locked --release -p larp`).
+    2. Builds `ReLarpory.exe` in release mode (`cargo build --locked --release -p larp`).
     3. Downloads and caches official public runtime redistributables into
        `target\runtime-deps\`:
        - Microsoft DirectX 12 Agility SDK 1.620.2 (NuGet)
        - SDL3 3.4.20 (libsdl-org/SDL)
        - AMD FidelityFX SDK v2.3.0 / FSR 4.1.2 (GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
        - Optional NVIDIA DLSS (-WithDlss, NVIDIA/DLSS)
-    4. Stages launchers (`scripts\package\*`), `larp.exe`, `shader-replace\*`,
+    4. Stages launchers (`scripts\package\*`), `ReLarpory.exe`, `shader-replace\*`,
        and runtime DLLs into `dist\ReLarpory\` (or `-OutDir`). Existing user
        `options.ini`, `game-dir.txt`, `cache\`, `data\`, and `logs\` are preserved.
 
@@ -110,10 +110,10 @@ if (-not $dxcPath) {
 $env:DXC = $dxcPath
 
 # ---------------------------------------------------------------------------
-# 2. Build larp.exe + replacement shaders
+# 2. Build ReLarpory.exe + replacement shaders
 # ---------------------------------------------------------------------------
 if (-not $SkipBuild) {
-    Write-Host '[2/4] Building larp.exe (release) and compiling replacement shaders...'
+    Write-Host '[2/4] Building ReLarpory.exe (release) and compiling replacement shaders...'
     Push-Location $repoRoot
     try {
         & cargo build --locked --release -p larp
@@ -125,7 +125,7 @@ if (-not $SkipBuild) {
     Write-Host '[2/4] Skipping cargo build (-SkipBuild).'
 }
 
-$builtExe = Join-Path $repoRoot 'target\release\larp.exe'
+$builtExe = Join-Path $repoRoot 'target\release\ReLarpory.exe'
 $builtShaders = Join-Path $repoRoot 'target\shader-replace'
 if (-not (Test-Path $builtExe)) { throw "Missing $builtExe" }
 if (-not (Test-Path $builtShaders)) { throw "Missing $builtShaders" }
@@ -197,7 +197,7 @@ foreach ($f in @('configure.ps1', 'launch.ps1')) {
 }
 
 # Executable + compiled replacement shaders
-Copy-Item -Force $builtExe (Join-Path $binDir 'larp.exe')
+Copy-Item -Force $builtExe (Join-Path $binDir 'ReLarpory.exe')
 Copy-Item -Force (Join-Path $builtShaders '*') $shaderDstDir
 
 # DirectX 12 Agility SDK DLLs
@@ -218,7 +218,7 @@ if ($WithDlss) {
 # Sanity check
 $shaderCount = (Get-ChildItem $shaderDstDir -Filter '*.dxil').Count
 foreach ($req in @(
-    (Join-Path $binDir 'larp.exe'),
+    (Join-Path $binDir 'ReLarpory.exe'),
     (Join-Path $d3d12Dir 'D3D12Core.dll'),
     (Join-Path $binDir 'SDL3.dll'),
     (Join-Path $fsrDir 'amd_fidelityfx_loader_dx12.dll'),

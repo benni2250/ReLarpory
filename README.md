@@ -34,7 +34,7 @@ Both the **untouched original `larp` release (`1c2a608`)** and our **Community E
 
 | Version | Branch / Release | Direct Source ZIP |
 |---|---|---|
-| **ReLarpory (Recommended)** | [`main`](https://github.com/benni2250/ReLarpory/tree/main) / [**Prebuilt `bin/larp.exe`**](bin/larp.exe) | [Download Source (.zip)](https://github.com/benni2250/ReLarpory/archive/refs/heads/main.zip) |
+| **ReLarpory (Recommended)** | [`main`](https://github.com/benni2250/ReLarpory/tree/main) / [**Prebuilt `bin/ReLarpory.exe`**](bin/ReLarpory.exe) | [Download Source (.zip)](https://github.com/benni2250/ReLarpory/archive/refs/heads/main.zip) |
 | **Upstream `larp-amd`** | [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) | — |
 
 ---
@@ -50,7 +50,7 @@ cd ReLarpory
 ```
 
 `build.cmd` ([`scripts/build-standalone.ps1`](scripts/build-standalone.ps1)) automatically:
-1. Locates or downloads Microsoft `dxc.exe` and builds `larp.exe` + all compiled replacement shaders (`shaders\replace\*.hlsl` → `bin\shader-replace\*.dxil`).
+1. Locates or downloads Microsoft `dxc.exe` and builds `ReLarpory.exe` + all compiled replacement shaders (`shaders\replace\*.hlsl` → `bin\shader-replace\*.dxil`).
 2. Fetches and caches the official public runtime redistributables into `target\runtime-deps\` (**DirectX 12 Agility SDK 1.620.2**, **SDL3 3.4.20**, **AMD FidelityFX SDK / FSR 4.1.2**; pass `-WithDlss` for NVIDIA DLSS, `-Zip` to also create a standalone zip).
 3. Outputs a complete, ready-to-run folder in **`dist\ReLarpory\`**.
 
@@ -58,14 +58,14 @@ cd ReLarpory
 
 ## 5-Step Quick Start
 
-1. **Build standalone** with `.\build.cmd` (produces `dist\ReLarpory\`) — or if you already have an existing Larp folder, replace its `bin\larp.exe` with [**`bin/larp.exe`**](bin/larp.exe).
+1. **Build standalone** with `.\build.cmd` (produces `dist\ReLarpory\`) — or if you already have an existing Larp folder, place [**`bin/ReLarpory.exe`**](bin/ReLarpory.exe) in its `bin\` folder.
 2. **Run `dist\ReLarpory\configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
 3. **NVIDIA GPUs — Set Shader Heap once** (open **Windows PowerShell as Administrator** and paste one line):
    ```powershell
-   & "C:\path\to\ReLarpory\bin\larp.exe" nv-profile --mb 2048
+   & "C:\path\to\ReLarpory\bin\ReLarpory.exe" nv-profile --mb 2048
    ```
    *(Use `--mb 1024` for 8 GB VRAM cards; no NVIDIA Profile Inspector needed!)*
-4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `ReLarpory\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
+4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `ReLarpory\bin\ReLarpory.exe`, and set it to **High Performance** (your dedicated GPU).
 5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
 
 ---
