@@ -5280,6 +5280,18 @@ impl<'a> Lower<'a> {
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
+        let fm = super::fast_math();
+        if super::rdna_float() & super::rdna::TRIG != 0 {
+            let part = if self.s.m.bounded(x, 8).is_some_and(|e| e <= 2.0) {
+                x
+            } else {
+                let whole = self.unary(26, x);
+                self.s.m.bin_flags(c, Bin::Sub, x, whole, fm)
+            };
+            let k = self.s.m.f32(TWO_PI.to_bits());
+            let angle = self.s.m.bin_flags(c, Bin::Mul, part, k, fm);
+            return self.unary(if cosine { 12 } else { 13 }, angle);
+        }
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
@@ -5317,33 +5329,60 @@ impl<'a> Lower<'a> {
     /// where the host's compare flushes it), and there `x × x` is +0 too (a denormal's
     /// square is below half the least denormal, so +0 to nearest whether the host
     /// flushes or not); everywhere else the legacy product is the plain one.
+    /// Whether `legacy_mul(inst, a, b)` can elide the `0 * x = 0` guard entirely.
+    fn legacy_mul_elidable(&self, inst: &Inst, a: V, b: V) -> (bool, bool, bool) {
+        if self.same_fsrc(inst, 0, 1) || a == b {
+            return (true, true, true);
+        }
+        let rf = super::rdna_float();
+        let (mut fa, mut fb) = (false, false);
+        if rf & super::rdna::LEGACY != 0 {
+            fa = self.s.m.bounded(a, 12).is_some();
+            fb = self.s.m.bounded(b, 12).is_some();
+            let not_zero = |x: V| self.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+            if (fa && fb) || not_zero(a) || not_zero(b) {
+                return (true, fa, fb);
+            }
+        }
+        if rf & super::rdna::LEGACY_FAST != 0 {
+            let ta = self.s.m.may_be_nonfinite(a, 12);
+            let tb = self.s.m.may_be_nonfinite(b, 12);
+            if !ta && !tb {
+                return (true, true, true);
+            }
+            fa |= !ta;
+            fb |= !tb;
+        }
+        (false, fa, fb)
+    }
+
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
         let fm = super::fast_math();
-        if self.same_fsrc(inst, 0, 1) {
-            return self.s.m.bin_flags(c, Bin::Mul, a, a, fm);
+        let (elide, fa, fb) = self.legacy_mul_elidable(inst, a, b);
+        if elide {
+            return self.s.m.bin_flags(c, Bin::Mul, a, b, fm);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
-        if super::rdna_float() & super::rdna::LEGACY != 0 {
-            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
-            let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || (fa && fb) || not_zero(self, a) || not_zero(self, b) {
-                if fm != 0 {
-                    self.s.m.set_flags(m, fm);
-                }
-                return m;
-            }
-            if fa || fb {
-                let finite = if fa { a } else { b };
-                let z = self.s.m.cmp(c, pred::OEQ, finite, zero);
-                return self.s.m.select(c, z, zero, m);
-            }
+        if (super::rdna_float() & (super::rdna::LEGACY | super::rdna::LEGACY_FAST) != 0) && (fa || fb) {
+            let finite = if fa { a } else { b };
+            let z = self.s.m.cmp(c, pred::OEQ, finite, zero);
+            return self.s.m.select(c, z, zero, m);
         }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
         self.s.m.select(c, z, zero, m)
+    }
+
+    fn legacy_mad(&mut self, inst: &Inst, a: V, b: V, acc: V) -> V {
+        let (elide, _, _) = self.legacy_mul_elidable(inst, a, b);
+        if elide && (super::rdna_float() & super::rdna::FMAD != 0) {
+            return self.fmad(a, b, acc);
+        }
+        let m = self.legacy_mul(inst, a, b);
+        self.s.m.bin_flags(self.cur, Bin::Add, m, acc, super::fast_math())
     }
 
     // ---- lane booleans ----
@@ -10610,25 +10649,28 @@ impl<'a> Lower<'a> {
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
-                        let m = self.s.m.bin_flags(c, Bin::Mul, a, bb, fm);
-                        self.s.m.bin_flags(c, Bin::Add, m, acc, fm)
+                        if super::rdna_float() & super::rdna::FMAD != 0 {
+                            self.fmad(a, bb, acc)
+                        } else {
+                            let m = self.s.m.bin_flags(c, Bin::Mul, a, bb, fm);
+                            self.s.m.bin_flags(c, Bin::Add, m, acc, fm)
+                        }
                     }
-                    _ => {
-                        let m = self.legacy_mul(inst, a, bb);
-                        self.s.m.bin_flags(c, Bin::Add, m, acc, fm)
-                    }
+                    _ => self.legacy_mad(inst, a, bb, acc),
                 };
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let fm = super::fast_math();
-                let m = if name == "v_mad_legacy_f32" {
-                    self.legacy_mul(inst, a, bb)
+                let r = if name == "v_mad_legacy_f32" {
+                    self.legacy_mad(inst, a, bb, cc)
+                } else if super::rdna_float() & super::rdna::FMAD != 0 {
+                    self.fmad(a, bb, cc)
                 } else {
-                    self.s.m.bin_flags(c, Bin::Mul, a, bb, fm)
+                    let m = self.s.m.bin_flags(c, Bin::Mul, a, bb, fm);
+                    self.s.m.bin_flags(c, Bin::Add, m, cc, fm)
                 };
-                let r = self.s.m.bin_flags(c, Bin::Add, m, cc, fm);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {

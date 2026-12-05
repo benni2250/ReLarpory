@@ -218,7 +218,16 @@ pub mod rdna {
     pub const MED3: u32 = 4;
     /// `v_fract_f32`: emit single `Frc` without `< 1.0` clamp.
     pub const FRACT: u32 = 8;
-    pub const ALL: u32 = MAX_MIN | LEGACY | MED3 | FRACT;
+    /// `v_mad_f32` / `v_mac_f32` / `v_madak_f32` / `v_madmk_f32`: emit single `dx.op.tertiary.f32(FMad)`.
+    pub const FMAD: u32 = 16;
+    /// `v_sin_f32` / `v_cos_f32`: streamlined RDNA turns trig (opt-in only via `LARP_RDNA_FLOAT`).
+    pub const TRIG: u32 = 32;
+    /// `v_mul_legacy_f32` / `v_mad_legacy_f32`: taint-based guard elision (opt-in only via `LARP_RDNA_FLOAT`).
+    pub const LEGACY_FAST: u32 = 64;
+    /// Safe default mask on AMD: exact RDNA lowering + `FMad` fusion.
+    pub const ALL: u32 = MAX_MIN | LEGACY | MED3 | FRACT | FMAD;
+    /// Full mask including opt-in experimental bits.
+    pub const MASK: u32 = ALL | TRIG | LEGACY_FAST;
 }
 
 /// AMD RDNA native float lowering mask (`LARP_RDNA_FLOAT`, default `rdna::ALL` on AMD, `0` elsewhere).
@@ -236,7 +245,7 @@ pub fn rdna_float() -> u32 {
             }
         })
     });
-    ov.map_or(rdna::ALL, |n| n & rdna::ALL)
+    ov.map_or(rdna::ALL, |n| n & rdna::MASK)
 }
 
 /// Per-instruction LLVM 3.7 fast-math flags for general FP32/FP16 ALU (`LARP_FAST_MATH`):
