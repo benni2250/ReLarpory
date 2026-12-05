@@ -1540,7 +1540,7 @@ fn create() -> windows::core::Result<Host> {
                 fast_math = format_args!("{:#x}", larp_shader::emit::fast_math()),
                 native_fp16 = larp_shader::emit::native_fp16(),
                 smart_barrier = larp_shader::emit::smart_barrier(),
-                "host device: AMD GPU detected (RDNA native shader codegen and AMD workarounds active)"
+                "host device: AMD GPU detected (RDNA native shader codegen active; LARP_HEAP_FIRST_LANE enabled for all AMD)"
             );
         }
         tracing::info!("host device: D3D12 device made");
