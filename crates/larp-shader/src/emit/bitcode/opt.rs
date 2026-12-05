@@ -87,12 +87,14 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// Native 16-bit (`half` or `i16`) types.
+    pub low_precision: bool,
 }
 
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
-    Bin(u8, V, V),
+    Bin(u8, u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -237,6 +239,7 @@ impl Module {
                 let mut changed = self.merge(passes);
                 if passes & FOLD != 0 {
                     changed |= self.prune();
+                    changed |= self.simplify_cfg();
                 }
                 if !changed {
                     break;
@@ -582,12 +585,19 @@ impl Module {
                         }
                         let V::Const(c) = x else { return None };
                         let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
+                        let to_half = matches!(self.types[ty.0 as usize], TypeDef::Half);
                         match self.consts[c as usize].1 {
                             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                                 Some(self.f32(bits as u32))
                             }
                             Const::Float(bits) if self.int_bits(ty) == Some(32) => {
                                 Some(self.int_const(ty, i64::from(bits as i32)))
+                            }
+                            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                                Some(self.f16(bits as u16))
+                            }
+                            Const::Half(bits) if self.int_bits(ty) == Some(16) => {
+                                Some(self.int_const(ty, i64::from(bits as i16)))
                             }
                             _ => None,
                         }
@@ -717,12 +727,14 @@ impl Module {
                 } else {
                     (*a, *b)
                 };
-                Key::Bin(*op as u8, a, b)
+                Key::Bin(*op as u8, inst.flags, a, b)
             }
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
+            // Keep getDimensions in place: AMD's compiler can crash when CSE hoists it across blocks.
+            Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.getDimensions" => return None,
             Op::Call(f, args) => Key::Call(*f, args.clone()),
             Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
             Op::Load(p) => Key::Load(*p),
@@ -980,6 +992,356 @@ impl Module {
         true
     }
 
+    /// The bits of a 32-bit float constant, given directly or as a bitcast of an i32 constant.
+    pub(crate) fn float_k(&self, v: V) -> Option<f32> {
+        let (v, cast) = match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, x) => (x, true),
+                _ => return None,
+            },
+            _ => (v, false),
+        };
+        let V::Const(i) = v else { return None };
+        match &self.consts[i as usize].1 {
+            Const::Float(bits) if !cast => Some(f32::from_bits(*bits)),
+            Const::Int(_) if cast => {
+                let (bits, x) = self.int_k(v)?;
+                (bits == 32).then_some(f32::from_bits(x as u32))
+            }
+            _ => None,
+        }
+    }
+
+    fn strip(&self, mut v: V) -> V {
+        for _ in 0..8 {
+            let V::Inst(i) = v else { break };
+            match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, x) => match x {
+                    V::Inst(j) => match self.insts[j as usize].op {
+                        Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => v = y,
+                        _ => break,
+                    },
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
+        v
+    }
+
+    /// For a float provably finite (never Inf/NaN): a power of two its magnitude does not pass.
+    pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {
+        self.bounded_in(v, depth)
+    }
+
+    fn bounded_in(&self, v: V, depth: u32) -> Option<f32> {
+        if let Some(k) = self.float_k(v) {
+            return k.is_finite().then(|| k.abs().max(1e-30).log2().ceil());
+        }
+        let V::Inst(i) = v else { return None };
+        let depth = depth.checked_sub(1)?;
+        let of = |v: V| self.bounded_in(v, depth);
+        let held = |b: f32| (b < 126.0).then_some(b);
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Some(32.0),
+            Op::Cast(Cast::Bitcast, x) => match *x {
+                V::Inst(j) => match self.insts[j as usize].op {
+                    Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
+                    _ => None,
+                },
+                _ => None,
+            },
+            Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
+            Op::Bin(Bin::Add | Bin::Sub, a, b) => held(of(*a)?.max(of(*b)?) + 1.0),
+            Op::Bin(Bin::SDiv | Bin::UDiv, a, b) => {
+                let k = self.float_k(*b).filter(|k| k.is_finite() && *k != 0.0)?;
+                held(of(*a)? - k.abs().log2().floor() + 1.0)
+            }
+            Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),
+            Op::Call(_, args) => {
+                let (_, code) = self.int_k(*args.first()?)?;
+                match (code, &args[1..]) {
+                    (7, [_]) => Some(0.0),
+                    (6, [x]) => of(*x),
+                    (22 | 12 | 13, [x]) => of(*x).map(|_| 0.0),
+                    (21, [x]) => of(*x).and_then(|e| (e <= 6.0).then(|| 2.0f32.powf(e).ceil().max(0.0))),
+                    (24, [x]) => {
+                        let e = of(*x)?;
+                        self.exact_nonneg(*x, depth).then(|| (e * 0.5).ceil())
+                    }
+                    (26..=29, [x]) => held(of(*x)? + 1.0),
+                    (35 | 36, [a, b]) => match (of(*a), of(*b)) {
+                        (Some(x), Some(y)) => Some(x.max(y)),
+                        _ => {
+                            let other = if code == 35 { 36 } else { 35 };
+                            let (inner, k) = if self.float_k(*b).is_some() { (*a, *b) } else { (*b, *a) };
+                            let k = self.float_k(k).and_then(|_| of(k))?;
+                            let V::Inst(j) = self.strip(inner) else { return None };
+                            let Op::Call(_, inner) = &self.insts[j as usize].op else { return None };
+                            let (_, code) = self.int_k(*inner.first()?)?;
+                            let low = inner[1..].iter().find(|x| self.float_k(**x).is_some())?;
+                            (code == other).then_some(())?;
+                            Some(k.max(of(*low)?))
+                        }
+                    },
+                    (46, [a, b, c]) => held((of(*a)? + of(*b)?).max(of(*c)?) + 1.0),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn exact_nonneg(&self, v: V, depth: u32) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k.is_finite() && k >= 0.0;
+        }
+        let Some(depth) = depth.checked_sub(1) else { return false };
+        let V::Inst(i) = self.strip(v) else { return false };
+        let inst = &self.insts[i as usize];
+        let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
+        match &inst.op {
+            Op::Cast(Cast::UiToFp, _) => true,
+            Op::Bin(Bin::Add, a, b) if float => self.exact_nonneg(*a, depth) && self.exact_nonneg(*b, depth),
+            Op::Bin(Bin::Mul, a, b) if float => {
+                (self.strip(*a) == self.strip(*b) && self.bounded_in(*a, depth).is_some())
+                    || (self.exact_nonneg(*a, depth) && self.exact_nonneg(*b, depth))
+            }
+            Op::Select(_, a, b) if float => self.exact_nonneg(*a, depth) && self.exact_nonneg(*b, depth),
+            Op::Call(_, args) => {
+                let Some((_, code)) = args.first().and_then(|a| self.int_k(*a)) else { return false };
+                match (code, &args[1..]) {
+                    (7, [_]) => true,
+                    (6 | 22, [x]) => self.bounded_in(*x, depth).is_some(),
+                    (21, [x]) => self.bounded_in(*x, depth).is_some_and(|e| e <= 6.0),
+                    (24, [x]) => self.bounded_in(*x, depth).is_some() && self.exact_nonneg(*x, depth),
+                    (35, [a, b]) => {
+                        (self.exact_nonneg(*a, depth) && self.bounded_in(*b, depth).is_some())
+                            || (self.exact_nonneg(*b, depth) && self.bounded_in(*a, depth).is_some())
+                    }
+                    (36, [a, b]) => self.exact_nonneg(*a, depth) && self.exact_nonneg(*b, depth),
+                    (46, [a, b, c]) => {
+                        self.exact_nonneg(*c, depth)
+                            && ((self.strip(*a) == self.strip(*b) && self.bounded_in(*a, depth).is_some())
+                                || (self.exact_nonneg(*a, depth) && self.exact_nonneg(*b, depth)))
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Simplifies control flow: folds identical `CondBr(c, s, s)`, bypasses empty
+    /// unconditional non-header trampolines, and merges single-predecessor linear
+    /// chains (`P -> B`) while preserving loop headers and critical-edge phi trampolines.
+    fn simplify_cfg(&mut self) -> bool {
+        if self.blocks.len() <= 1 {
+            return false;
+        }
+        let mut any_changed = false;
+        for _ in 0..8 {
+            let n = self.blocks.len();
+            let tree = self.dominator_tree();
+            let mut rpo = vec![usize::MAX; n];
+            for (idx, &b) in tree.order.iter().enumerate() {
+                rpo[b] = idx;
+            }
+            let mut is_loop_header = vec![false; n];
+            for &b in &tree.order {
+                for &p in &tree.preds[b] {
+                    if rpo[p] != usize::MAX && rpo[p] >= rpo[b] {
+                        is_loop_header[b] = true;
+                        break;
+                    }
+                }
+            }
+
+            let mut round_changed = false;
+
+            // Pass A: fold identical CondBr(c, s, s) -> Br(s) when phi values match.
+            for &b in &tree.order {
+                let Some(Term::CondBr(_, t, f)) = self.blocks[b].term else {
+                    continue;
+                };
+                if t != f {
+                    continue;
+                }
+                let s = t;
+                let phis_ok = self.blocks[s].phis.iter().all(|&p| {
+                    let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                        return true;
+                    };
+                    let mut first: Option<V> = None;
+                    for &(v, from) in incoming {
+                        if from == b {
+                            match first {
+                                None => first = Some(v),
+                                Some(prev) if prev != v => return false,
+                                _ => {}
+                            }
+                        }
+                    }
+                    true
+                });
+                if !phis_ok {
+                    continue;
+                }
+                self.blocks[b].term = Some(Term::Br(s));
+                for &p in &self.blocks[s].phis {
+                    if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                        let mut kept_one = false;
+                        incoming.retain(|&(_, from)| {
+                            if from != b {
+                                true
+                            } else if !kept_one {
+                                kept_one = true;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                }
+                round_changed = true;
+            }
+
+            // Pass B: bypass empty unconditional non-header trampolines `P -> B -> S`.
+            for &b in &tree.order {
+                if b == 0 || is_loop_header[b] {
+                    continue;
+                }
+                let Some(Term::Br(s)) = self.blocks[b].term else {
+                    continue;
+                };
+                if s == b || !self.blocks[b].phis.is_empty() || !self.blocks[b].body.is_empty() {
+                    continue;
+                }
+                let preds = tree.preds[b].clone();
+                let s_has_phis = !self.blocks[s].phis.is_empty();
+                for p in preds {
+                    if p == b || rpo[p] == usize::MAX {
+                        continue;
+                    }
+                    let Some(p_term) = self.blocks[p].term else {
+                        continue;
+                    };
+                    if matches!(p_term, Term::CondBr(_, t, f) if t == b && f == b) {
+                        continue;
+                    }
+                    let already_pred = successors(Some(p_term)).contains(&s);
+                    if matches!(p_term, Term::CondBr(_, t, f) if t != s && f != s)
+                        && (tree.preds[s].len() >= 2 || is_loop_header[s])
+                    {
+                        continue;
+                    }
+                    if s_has_phis && already_pred {
+                        let compatible = self.blocks[s].phis.iter().all(|&phi| {
+                            let Op::Phi(incoming) = &self.insts[phi as usize].op else {
+                                return true;
+                            };
+                            let vb = incoming.iter().find(|&&(_, from)| from == b).map(|&(v, _)| v);
+                            let vp = incoming.iter().find(|&&(_, from)| from == p).map(|&(v, _)| v);
+                            vb.is_some() && vb == vp
+                        });
+                        if !compatible {
+                            continue;
+                        }
+                    }
+                    let new_term = match p_term {
+                        Term::Br(x) if x == b => Term::Br(s),
+                        Term::CondBr(c, t, f) if t == b => {
+                            if f == s { Term::Br(s) } else { Term::CondBr(c, s, f) }
+                        }
+                        Term::CondBr(c, t, f) if f == b => {
+                            if t == s { Term::Br(s) } else { Term::CondBr(c, t, s) }
+                        }
+                        _ => continue,
+                    };
+                    self.blocks[p].term = Some(new_term);
+                    if s_has_phis && !already_pred {
+                        for &phi in &self.blocks[s].phis {
+                            if let Op::Phi(incoming) = &mut self.insts[phi as usize].op
+                                && let Some(&(v, _)) = incoming.iter().find(|&&(_, from)| from == b)
+                            {
+                                incoming.push((v, p));
+                            }
+                        }
+                    }
+                    round_changed = true;
+                }
+            }
+
+            if round_changed {
+                let reached = self.reached();
+                let (blocks, insts) = (&mut self.blocks, &mut self.insts);
+                for (b, blk) in blocks.iter_mut().enumerate() {
+                    if reached[b] {
+                        for &p in &blk.phis {
+                            if let Op::Phi(incoming) = &mut insts[p as usize].op {
+                                incoming.retain(|&(_, from)| reached[from]);
+                            }
+                        }
+                    } else {
+                        blk.body.clear();
+                        blk.phis.clear();
+                        blk.term = None;
+                    }
+                }
+                any_changed = true;
+                continue;
+            }
+
+            // Pass C: merge linear single-predecessor chain `P -> B` (`P.term == Br(B)`).
+            let mut touched = vec![false; n];
+            for &b in &tree.order {
+                if b == 0 || is_loop_header[b] || touched[b] || !self.blocks[b].phis.is_empty() {
+                    continue;
+                }
+                if tree.preds[b].len() != 1 {
+                    continue;
+                }
+                let p = tree.preds[b][0];
+                if p == b
+                    || touched[p]
+                    || !matches!(self.blocks[p].term, Some(Term::Br(t)) if t == b)
+                {
+                    continue;
+                }
+                let Some(b_term) = self.blocks[b].term else {
+                    continue;
+                };
+                let mut b_body = std::mem::take(&mut self.blocks[b].body);
+                self.blocks[p].body.append(&mut b_body);
+                self.blocks[p].term = Some(b_term);
+                self.blocks[b].term = None;
+                let succs = successors(Some(b_term));
+                for (idx, &s) in succs.iter().enumerate() {
+                    if succs[..idx].contains(&s) {
+                        continue;
+                    }
+                    for &phi in &self.blocks[s].phis {
+                        if let Op::Phi(incoming) = &mut self.insts[phi as usize].op {
+                            for (_, from) in incoming.iter_mut() {
+                                if *from == b {
+                                    *from = p;
+                                }
+                            }
+                        }
+                    }
+                }
+                touched[p] = true;
+                touched[b] = true;
+                round_changed = true;
+            }
+            if !round_changed {
+                break;
+            }
+            any_changed = true;
+        }
+        any_changed
+    }
+
     /// Whether instruction `i` must stay whatever reads it.
     fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
@@ -1041,6 +1403,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let low16 = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
         let annotation = |h: V| -> Option<(i64, i64)> {
@@ -1069,7 +1432,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.low_precision |= low16(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let t = self.type_of(v);
+                    u.int64 |= wide(t);
+                    u.low_precision |= low16(t);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };

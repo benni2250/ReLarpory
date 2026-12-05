@@ -182,6 +182,10 @@ pub fn run(
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         larp_shader::emit::set_host_max_wave(n);
     }
+    if std::env::var("LARP_HOST_AMD").ok().as_deref() == Some("1") {
+        larp_shader::emit::set_host_amd(true);
+        larp_shader::emit::set_host_native_fp16(true);
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

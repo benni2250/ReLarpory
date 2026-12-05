@@ -72,10 +72,17 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then) and whether AMD BVH atomic fences are active.
+        // for them then) and host-dependent RDNA shader codegen settings.
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
             u8::from(larp_shader::emit::bvh_fences_enabled()),
+            u8::from(larp_shader::emit::host_amd()),
+            u8::from(larp_shader::emit::host_native_fp16()),
+            larp_shader::emit::rdna_float() as u8,
+            larp_shader::emit::fast_math(),
+            u8::from(larp_shader::emit::native_fp16()),
+            u8::from(larp_shader::emit::f16_nearest()),
+            u8::from(larp_shader::emit::smart_barrier()),
         ]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an

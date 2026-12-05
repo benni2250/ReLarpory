@@ -120,7 +120,10 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{bvh_fences_enabled, host_uses_wave32, set_host_amd, set_host_max_wave};
+pub use lower::{
+    bvh_fences_enabled, host_amd, host_native_fp16, host_uses_wave32, set_host_amd,
+    set_host_max_wave, set_host_native_fp16,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
@@ -203,6 +206,99 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+}
+
+/// AMD RDNA native float lowering bits (`LARP_RDNA_FLOAT`; all on AMD by default, 0 on other GPUs).
+pub mod rdna {
+    /// `v_max_f32` / `v_min_f32`: emit single `FMax`/`FMin` without `-0.0` fixup.
+    pub const MAX_MIN: u32 = 1;
+    /// `v_mul_legacy_f32` / `v_mad_legacy_f32`: elide zero-check when operands are provably finite or non-zero.
+    pub const LEGACY: u32 = 2;
+    /// `v_med3_f32` between two ordered finite constants: emit `FMin(FMax(v, lo), hi)`.
+    pub const MED3: u32 = 4;
+    /// `v_fract_f32`: emit single `Frc` without `< 1.0` clamp.
+    pub const FRACT: u32 = 8;
+    pub const ALL: u32 = MAX_MIN | LEGACY | MED3 | FRACT;
+}
+
+/// AMD RDNA native float lowering mask (`LARP_RDNA_FLOAT`, default `rdna::ALL` on AMD, `0` elsewhere).
+pub fn rdna_float() -> u32 {
+    if !lower::host_amd() {
+        return 0;
+    }
+    static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_RDNA_FLOAT").ok().and_then(|v| {
+            let v = v.trim();
+            match v.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => v.parse().ok(),
+            }
+        })
+    });
+    ov.map_or(rdna::ALL, |n| n & rdna::ALL)
+}
+
+/// Per-instruction LLVM 3.7 fast-math flags for general FP32/FP16 ALU (`LARP_FAST_MATH`):
+/// - `0`: off (strict IEEE 754)
+/// - `1` / `2` (default on AMD): `0x18` (`nsz | arcp` — turns `v_rcp_f32` into 1 hardware reciprocal
+///   and eliminates `-0.0` overhead while strictly preserving NaN and Inf)
+/// - `3` / `fast`: `0x1F` (full fast-math, opt-in only)
+/// Strict ops (`intersect`, `v_div_*`, un-elided `legacy_mul`) always stay at `flags = 0`.
+pub fn fast_math() -> u8 {
+    static OVERRIDE: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        match std::env::var("LARP_FAST_MATH").ok().as_deref().map(str::trim) {
+            Some("0") | Some("off") => Some(0),
+            Some("1") | Some("2") => Some(0x18),
+            Some("3") | Some("fast") => Some(0x1F),
+            _ => None,
+        }
+    });
+    ov.unwrap_or_else(|| if lower::host_amd() { 0x18 } else { 0 })
+}
+
+/// Whether to use the 43-instruction software nearest-even f32->f16 conversion (`LARP_F16_NEAREST=1`)
+/// instead of hardware 1-instruction `dx.op.legacyF32ToF16` / SM 6.2 `fptrunc` (default: false).
+pub fn f16_nearest() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_F16_NEAREST")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| v == "1")
+    })
+}
+
+/// Whether to emit SM 6.2 native 16-bit `half` DXIL operations for FP16 scalar, packed (`v_pk_*_f16`),
+/// mixed FMA, and `d16` loads (`LARP_NATIVE_FP16=1`; opt-in, requires `Native16BitShaderOpsSupported`,
+/// disabled when `LARP_F16_NEAREST=1`).
+pub fn native_fp16() -> bool {
+    if f16_nearest() || !lower::host_native_fp16() {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_NATIVE_FP16")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| v == "1")
+    })
+}
+
+/// Whether `s_barrier` omits the global UAV memory fence bit when CFG reachability proves no UAV
+/// store/atomic can reach that barrier (`LARP_SMART_BARRIER=1`, opt-in).
+pub fn smart_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_SMART_BARRIER")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| v == "1")
+    })
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,

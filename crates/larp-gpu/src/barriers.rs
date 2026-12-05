@@ -962,6 +962,132 @@ impl Wait {
     }
 }
 
+/// D3D12 Enhanced Barrier sync bits allowed on a `COMPUTE` command list.
+const SYNC_COMPUTE_ALLOWED: u32 =
+    0x1 | 0x80 | 0x100 | 0x200 | 0x800 | 0x4000 | 0x8000 | 0x80_0000 | 0x100_0000 | 0x8000_0000;
+/// D3D12 Enhanced Barrier access bits allowed on a `COMPUTE` command list.
+const ACCESS_COMPUTE_ALLOWED: u32 = 0x2 | 0x10 | 0x80 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x8000;
+
+fn compute_sync(sync: u32) -> u32 {
+    if sync == SYNC_NONE {
+        return SYNC_NONE;
+    }
+    if sync & SYNC_ALL != 0 {
+        return SYNC_ALL;
+    }
+    let mut s = sync;
+    if s & (SYNC_ALL_SHADING | 0x2000) != 0 {
+        s |= SYNC_COMPUTE_SHADING;
+    }
+    s &= SYNC_COMPUTE_ALLOWED;
+    if s == 0 { SYNC_ALL } else { s }
+}
+
+fn compute_access(access: u32) -> u32 {
+    if access == ACCESS_COMMON || access == ACCESS_NO_ACCESS {
+        return access;
+    }
+    let a = access & ACCESS_COMPUTE_ALLOWED;
+    if a == 0 { ACCESS_COMMON } else { a }
+}
+
+fn compute_layout(layout: u32) -> u32 {
+    match layout {
+        LAYOUT_UNDEFINED | LAYOUT_COMMON | LAYOUT_GENERIC_READ | LAYOUT_UNORDERED_ACCESS | LAYOUT_SHADER_RESOURCE
+        | LAYOUT_COPY_SOURCE | LAYOUT_COPY_DEST | 24..=29 => layout,
+        18 => LAYOUT_COMMON,
+        19 => LAYOUT_GENERIC_READ,
+        20 => LAYOUT_UNORDERED_ACCESS,
+        21 => LAYOUT_SHADER_RESOURCE,
+        22 => LAYOUT_COPY_SOURCE,
+        23 => LAYOUT_COPY_DEST,
+        _ => LAYOUT_COMMON,
+    }
+}
+
+pub(crate) fn sanitize_compute_global(g: &mut Global) {
+    g.sync = [compute_sync(g.sync[0]), compute_sync(g.sync[1])];
+    g.access = [compute_access(g.access[0]), compute_access(g.access[1])];
+    for i in 0..2 {
+        if g.sync[i] == SYNC_NONE {
+            g.access[i] = ACCESS_NO_ACCESS;
+        }
+    }
+    if !g.global_takes() {
+        g.sync = [
+            if g.sync[0] == SYNC_NONE { SYNC_ALL } else { g.sync[0] },
+            if g.sync[1] == SYNC_NONE { SYNC_ALL } else { g.sync[1] },
+        ];
+        g.access = [ACCESS_COMMON, ACCESS_COMMON];
+    }
+}
+
+/// Access bits allowed on a compute command list for texture layout `layout`,
+/// and the fallback access if the title's bits were all graphics-only.
+fn compute_texture_layout_access(layout: u32) -> (u32, u32) {
+    match layout {
+        // COMMON / COMPUTE_QUEUE_COMMON
+        LAYOUT_COMMON | 24 => (
+            ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST,
+            ACCESS_COMMON,
+        ),
+        // GENERIC_READ / COMPUTE_QUEUE_GENERIC_READ
+        LAYOUT_GENERIC_READ | 25 => (ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE),
+        // UNORDERED_ACCESS / COMPUTE_QUEUE_UNORDERED_ACCESS
+        LAYOUT_UNORDERED_ACCESS | 26 => (ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS),
+        // SHADER_RESOURCE / COMPUTE_QUEUE_SHADER_RESOURCE
+        LAYOUT_SHADER_RESOURCE | 27 => (ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE),
+        // COPY_SOURCE / COMPUTE_QUEUE_COPY_SOURCE
+        LAYOUT_COPY_SOURCE | 28 => (ACCESS_COPY_SOURCE, ACCESS_COPY_SOURCE),
+        // COPY_DEST / COMPUTE_QUEUE_COPY_DEST
+        LAYOUT_COPY_DEST | 29 => (ACCESS_COPY_DEST, ACCESS_COPY_DEST),
+        _ => (ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON),
+    }
+}
+
+pub(crate) fn sanitize_compute_texture(t: &mut Texture) {
+    for i in 0..2 {
+        let layout = compute_layout(t.layout[i]);
+        t.layout[i] = layout;
+        if layout == LAYOUT_UNDEFINED {
+            t.sync[i] = SYNC_NONE;
+            t.access[i] = ACCESS_NO_ACCESS;
+            continue;
+        }
+        let mut sync = compute_sync(t.sync[i]);
+        if sync == SYNC_NONE {
+            t.sync[i] = SYNC_NONE;
+            t.access[i] = ACCESS_NO_ACCESS;
+            continue;
+        }
+        let (allowed, fallback) = compute_texture_layout_access(layout);
+        let access = if t.access[i] == ACCESS_NO_ACCESS {
+            ACCESS_NO_ACCESS
+        } else if t.access[i] == ACCESS_COMMON {
+            if layout == LAYOUT_COMMON || layout == 24 {
+                ACCESS_COMMON
+            } else {
+                fallback
+            }
+        } else {
+            let masked = t.access[i] & allowed;
+            if masked != 0 { masked } else { fallback }
+        };
+        if access != ACCESS_NO_ACCESS && access != ACCESS_COMMON && sync & SYNC_ALL == 0 {
+            if access & (ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS) != 0
+                && sync & (SYNC_COMPUTE_SHADING | 0x100 | 0x8000) == 0
+            {
+                sync |= SYNC_COMPUTE_SHADING;
+            }
+            if access & (ACCESS_COPY_SOURCE | ACCESS_COPY_DEST) != 0 && sync & SYNC_COPY == 0 {
+                sync |= SYNC_COPY;
+            }
+        }
+        t.sync[i] = sync;
+        t.access[i] = access;
+    }
+}
+
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
@@ -978,7 +1104,11 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    let mut g = wait.global();
+    if list.is_compute() {
+        sanitize_compute_global(&mut g);
+    }
+    record(&list.list7, &[g], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1041,11 +1171,22 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
+        let is_compute = list.is_compute();
+        if is_compute {
+            for g in &mut read.kept {
+                sanitize_compute_global(g);
+            }
+            for t in &mut read.textures {
+                sanitize_compute_texture(t);
+            }
+        }
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
+        if !is_compute {
+            for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+                list.twin_out(&read.copies[*at], twin, *sub);
+            }
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
@@ -1054,8 +1195,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
-            list.twin_in(&read.copies[*at], twin, *sub);
+        if !is_compute {
+            for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
+                list.twin_in(&read.copies[*at], twin, *sub);
+            }
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();

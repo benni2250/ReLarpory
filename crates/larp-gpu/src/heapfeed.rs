@@ -215,6 +215,10 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// Cached CPU staging for small announcements, coalesced (overlaps
+    /// deduplicated in write order and touching ranges merged) in `send()`.
+    small_bytes: Vec<u8>,
+    small_spans: Vec<(u64, usize, usize, u32)>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -235,6 +239,8 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    small_bytes: Vec::new(),
+    small_spans: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -244,6 +250,17 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     #[cfg(feature = "diagnostics")]
     follow: Follow::new(),
 });
+
+/// Reusable cleared staging buffers for `small_bytes` / `small_spans` to avoid
+/// per-send heap reallocations.
+static SPARE_SMALL: Mutex<(Vec<u8>, Vec<(u64, usize, usize, u32)>)> = Mutex::new((Vec::new(), Vec::new()));
+
+/// Announcements up to this size (when no large copy is ahead of them) stage in
+/// cached RAM and coalesce in `send()`.
+const SMALL_LIMIT: usize = 1 << 20;
+const SMALL_BATCH_MAX: usize = 16 << 20;
+/// Maximum size of one arena piece cut from `Staging` (`staging::ARENA_PIECE_MOST`).
+const STAGING_CHUNK_MAX: usize = 4 << 20;
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -326,22 +343,39 @@ impl Feed {
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
-        let len = (to - from) as u64;
+        let n = to - from;
+        // Fast path: small runtime announcements stage in cached RAM and coalesce
+        // (overlap-deduplicated + touching ranges merged) in `send()`, avoiding
+        // per-announcement write-combined cuts and COM resource clones.
+        if self.queued.is_empty() && n <= SMALL_LIMIT && self.small_bytes.len() + n <= SMALL_BATCH_MAX {
+            let off = self.small_bytes.len();
+            self.small_bytes.resize(off + n, 0);
+            take(from, self.small_bytes[off..].as_mut_ptr(), n);
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                model[from - start..to - start].copy_from_slice(&self.small_bytes[off..off + n]);
+            }
+            let seq = self.small_spans.len() as u32;
+            self.small_spans.push(((from - start) as u64, off, n, seq));
+            QUEUED.store(true, Ordering::Release);
+            return Ok(());
+        }
+        let len = n as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
-            take(from, beside.as_mut_ptr(), to - from);
-            // SAFETY: `data` is mapped upload memory of `to - from` bytes,
+            take(from, beside.as_mut_ptr(), n);
+            // SAFETY: `data` is mapped upload memory of `n` bytes,
             // apart from the model.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, n) };
             self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
-        take(from, data, to - from);
+        take(from, data, n);
         self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
         QUEUED.store(true, Ordering::Release);
         Ok(())
@@ -1544,13 +1578,13 @@ const LIE_CLOSE: u64 = 4096;
 /// what fewer and larger copies could be: copies that touch are one copy
 /// if their upload pieces touch as well; copies with a gap between are one
 /// only by a copy that writes the gap too.
-fn lie(queued: &[Queued]) {
-    let mut order: Vec<&Queued> = queued.iter().collect();
+fn lie(copies: &[CopyUp]) {
+    let mut order: Vec<&CopyUp> = copies.iter().collect();
     order.sort_unstable_by_key(|q| q.at);
     let mut counts = [0u64; 10];
     (counts[0], counts[1]) = (1, order.len() as u64);
     // The copy before that reaches furthest.
-    let mut reach: Option<&Queued> = None;
+    let mut reach: Option<&CopyUp> = None;
     for q in order {
         if let Some(r) = reach {
             let end = r.at + r.len;
@@ -1558,7 +1592,7 @@ fn lie(queued: &[Queued]) {
                 None => counts[2] += 1,
                 Some(0) => {
                     counts[3] += 1;
-                    counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
+                    counts[4] += u64::from(q.from == r.from && q.offset == r.offset + r.len);
                 }
                 Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
                 Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
@@ -1572,6 +1606,33 @@ fn lie(queued: &[Queued]) {
     }
     for (sum, n) in LIE.iter().zip(counts) {
         sum.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Cuts a `Staging` piece of `len` bytes and marks it taken by submission `number`.
+fn cut_staging(len: u64, number: u64) -> Option<Piece> {
+    let mut made: Option<Made> = None;
+    loop {
+        let mut feed = feed();
+        match feed.staging.cut_from(len, &mut made) {
+            Ok(piece) => {
+                feed.staging.taken(piece.arena, number);
+                drop(feed);
+                drop(made);
+                return Some(piece);
+            }
+            Err(want) => {
+                drop(feed);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        no_upload_memory();
+                        return None;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1607,36 +1668,143 @@ pub(crate) fn queued() -> bool {
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
+    let (spare_bytes, spare_spans) = {
+        let mut s = SPARE_SMALL.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::take(&mut s.0), std::mem::take(&mut s.1))
+    };
+    let (mut small_bytes, mut small_spans, queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
+        let small_bytes = std::mem::replace(&mut feed.small_bytes, spare_bytes);
+        let small_spans = std::mem::replace(&mut feed.small_spans, spare_spans);
         let queued = std::mem::take(&mut feed.queued);
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
         let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+        (small_bytes, small_spans, queued, heap.shadow.buffer.clone())
     };
-    if queued.is_empty() {
+    if small_spans.is_empty() && queued.is_empty() {
+        small_bytes.clear();
+        let mut s = SPARE_SMALL.lock().unwrap_or_else(|e| e.into_inner());
+        if s.0.capacity() < small_bytes.capacity() {
+            s.0 = small_bytes;
+        }
+        if s.1.capacity() < small_spans.capacity() {
+            s.1 = small_spans;
+        }
         return;
     }
-    if crate::cardzones::times() {
-        lie(&queued);
+
+    let mut copies: Vec<CopyUp> = Vec::with_capacity(small_spans.len() + queued.len());
+    let mut own_buffers: Vec<ID3D12Resource> = Vec::new();
+
+    if !small_spans.is_empty() {
+        // Sort by destination offset, then sequence number, and collapse every
+        // overlapping or touching run into a single contiguous range with
+        // latest-write-wins semantics.
+        small_spans.sort_unstable_by_key(|&(at, _, _, seq)| (at, seq));
+        let mut merged_bytes: Vec<u8> = Vec::new();
+        // (dst_at, from_merged, byte_off, len)
+        let mut runs: Vec<(u64, bool, usize, usize)> = Vec::with_capacity(small_spans.len());
+        let mut i = 0;
+        while i < small_spans.len() {
+            let run_start = small_spans[i].0;
+            let mut run_end = run_start + small_spans[i].2 as u64;
+            let mut j = i + 1;
+            while j < small_spans.len() && small_spans[j].0 <= run_end {
+                run_end = run_end.max(small_spans[j].0 + small_spans[j].2 as u64);
+                j += 1;
+            }
+            if j == i + 1 {
+                runs.push((run_start, false, small_spans[i].1, small_spans[i].2));
+            } else {
+                small_spans[i..j].sort_unstable_by_key(|&(_, _, _, seq)| seq);
+                let run_len = (run_end - run_start) as usize;
+                let moff = merged_bytes.len();
+                merged_bytes.resize(moff + run_len, 0);
+                for &(at, off, len, _) in &small_spans[i..j] {
+                    let rel = (at - run_start) as usize;
+                    merged_bytes[moff + rel..moff + rel + len].copy_from_slice(&small_bytes[off..off + len]);
+                }
+                runs.push((run_start, true, moff, run_len));
+            }
+            i = j;
+        }
+
+        // Pack the coalesced disjoint runs sequentially into as few Staging pieces
+        // as possible (typically one single 16 MiB arena cut per send).
+        let mut idx = 0;
+        while idx < runs.len() {
+            let mut chunk_bytes = 0usize;
+            let mut end = idx;
+            while end < runs.len() {
+                let len = runs[end].3;
+                if chunk_bytes > 0 && chunk_bytes + len > STAGING_CHUNK_MAX {
+                    break;
+                }
+                chunk_bytes += len;
+                end += 1;
+                if chunk_bytes >= STAGING_CHUNK_MAX {
+                    break;
+                }
+            }
+            if let Some(piece) = cut_staging(chunk_bytes as u64, number) {
+                let mut cursor = 0usize;
+                for &(at, from_merged, off, len) in &runs[idx..end] {
+                    let src = if from_merged { &merged_bytes[off..off + len] } else { &small_bytes[off..off + len] };
+                    // SAFETY: `piece.data` maps `chunk_bytes` of write-combined upload memory.
+                    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), piece.data.add(cursor), len) };
+                    copies.push(CopyUp {
+                        class: CopyClass::Heap,
+                        to: buffer.clone(),
+                        from: piece.buffer.clone(),
+                        offset: piece.offset + cursor as u64,
+                        at,
+                        len: len as u64,
+                    });
+                    cursor += len;
+                }
+                if piece.arena.is_none() {
+                    own_buffers.push(piece.buffer);
+                }
+            }
+            idx = end;
+        }
     }
-    let copies: Vec<CopyUp> = queued
-        .iter()
-        .map(|q| CopyUp {
-            class: CopyClass::Heap,
-            to: buffer.clone(),
-            from: q.buffer.clone(),
-            offset: q.offset,
-            at: q.at,
-            len: q.len,
-        })
-        .collect();
-    host.copy_send(number, &copies);
+
+    small_bytes.clear();
+    small_spans.clear();
+    {
+        let mut s = SPARE_SMALL.lock().unwrap_or_else(|e| e.into_inner());
+        if s.0.capacity() < small_bytes.capacity() {
+            s.0 = small_bytes;
+        }
+        if s.1.capacity() < small_spans.capacity() {
+            s.1 = small_spans;
+        }
+    }
+
+    copies.extend(queued.iter().map(|q| CopyUp {
+        class: CopyClass::Heap,
+        to: buffer.clone(),
+        from: q.buffer.clone(),
+        offset: q.offset,
+        at: q.at,
+        len: q.len,
+    }));
+
+    if crate::cardzones::times() && !copies.is_empty() {
+        lie(&copies);
+    }
+    if !copies.is_empty() {
+        host.copy_send(number, &copies);
+    }
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
+    for buf in own_buffers {
+        crate::host::retire(buf);
+    }
     for q in queued {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);

@@ -246,8 +246,17 @@ pub(crate) fn behind(
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
+    let is_compute = last.is_compute();
     for copy in &sources {
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+        let (mut there, mut back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+        if is_compute {
+            for t in &mut there {
+                crate::barriers::sanitize_compute_texture(t);
+            }
+            for t in &mut back {
+                crate::barriers::sanitize_compute_texture(t);
+            }
+        }
         if !there.is_empty() {
             moved.push(Arc::as_ptr(copy) as usize);
         }
