@@ -10,8 +10,9 @@ lawfully obtained copy of the title. It is not affiliated with or endorsed by an
 manufacturer, developer, or publisher.
 
 ### What this fork adds on top of `larp-amd`
-- **Native Hor+ `3440×1440` ultrawide output** (`resolution = 3440x1440` in `settings.ini` or `LARP_RESOLUTION=3440x1440`): display mode slot 1 patch, true Hor+ aspect ratio preservation, single-plane back-buffer pool check, sub-4K UI-root layout scaling (`5160×2160` virtual UI), and pause-map cursor/reticle alignment (ported from [ReVIctory](https://github.com/ReTerryDavis/ReVIctory), GPL-3.0-or-later).
-- **Small-upscale & native upscaler presets** (`upscaler_mode` in `settings.ini` / **F10** menu): adds `ultra quality` (`0.77×`), `high quality` (`0.85×`), and `native` (`1.0×`) alongside `quality`, `balanced`, `performance`, and `ultra performance`.
+- **Native Hor+ ultrawide outputs** (`2560x1080`, `3440x1440`, `3840x1600`, `5120x1440` via `resolution = ...` in `settings.ini` or `LARP_RESOLUTION=...`): display mode slot 1 patch, true Hor+ aspect ratio preservation, single-plane back-buffer pool check, sub-4K UI-root layout scaling (`2160 / height`), and pause-map cursor/reticle alignment (ported from [ReVIctory](https://github.com/ReTerryDavis/ReVIctory), GPL-3.0-or-later).
+- **Small-upscale & native upscaler presets** (`upscaler_mode` in `settings.ini` / **F10** menu): adds `native` (`1.0×`), `high quality` (`0.85×`), `ultra quality` (`0.77×`), and `fine quality` (`0.72×`) alongside `quality`, `balanced`, `performance`, and `ultra performance`.
+- **Stutter-free & Ryzen-friendly launcher templates** (`scripts/package/`): exposes `pipeline_wait_ms` (`LARP_PIPELINE_WAIT_MS`, default `8` ms to prevent mid-gameplay compile hitches), `preload_threads` (`LARP_PRELOAD_THREADS`, e.g. `max`), and `dstorage_workers` (`LARP_DSTORAGE_WORKERS`) in `options.ini` and `bin/launch.ps1`.
 
 ---
 
