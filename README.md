@@ -39,18 +39,33 @@ Both the **untouched original `larp` release (`1c2a608`)** and our **Community E
 
 ---
 
+## Clone & Build Standalone (No Other Larp Package Needed)
+
+ReLarpory can be built and run completely on its own straight from a fresh clone:
+
+```powershell
+git clone https://github.com/benni2250/ReLarpory.git
+cd ReLarpory
+.\build.cmd
+```
+
+`build.cmd` ([`scripts/build-standalone.ps1`](scripts/build-standalone.ps1)) automatically:
+1. Locates or downloads Microsoft `dxc.exe` and builds `larp.exe` + all compiled replacement shaders (`shaders\replace\*.hlsl` → `bin\shader-replace\*.dxil`).
+2. Fetches and caches the official public runtime redistributables into `target\runtime-deps\` (**DirectX 12 Agility SDK 1.620.2**, **SDL3 3.4.20**, **AMD FidelityFX SDK / FSR 4.1.2**; pass `-WithDlss` for NVIDIA DLSS, `-Zip` to also create a standalone zip).
+3. Outputs a complete, ready-to-run folder in **`dist\ReLarpory\`**.
+
+---
+
 ## 5-Step Quick Start
 
-> **Important:** Do **not** run `larp.exe` in an empty folder! You need the full Larp runtime folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`), then replace **`Larp\bin\larp.exe`** with the prebuilt [**`bin/larp.exe`**](bin/larp.exe) included in this repository (or build it from source with `cargo build --release -p larp`).
-
-1. **Extract base Larp package** and replace `Larp\bin\larp.exe` with [**`bin/larp.exe`**](bin/larp.exe) from this repo.
-2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
+1. **Build standalone** with `.\build.cmd` (produces `dist\ReLarpory\`) — or if you already have an existing Larp folder, replace its `bin\larp.exe` with [**`bin/larp.exe`**](bin/larp.exe).
+2. **Run `dist\ReLarpory\configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
 3. **NVIDIA GPUs — Set Shader Heap once** (open **Windows PowerShell as Administrator** and paste one line):
    ```powershell
-   & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048
+   & "C:\path\to\ReLarpory\bin\larp.exe" nv-profile --mb 2048
    ```
    *(Use `--mb 1024` for 8 GB VRAM cards; no NVIDIA Profile Inspector needed!)*
-4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `Larp\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
+4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `ReLarpory\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
 5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
 
 ---
