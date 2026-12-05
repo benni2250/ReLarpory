@@ -1,12 +1,17 @@
-# larp (Community Enhanced Fork)
+# ReLarpory (AMD + Hor+ Ultrawide Fork)
 
-A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies.
+A fork of [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) (based on
+[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) and
+[Marvisak/VIctory](https://github.com/Marvisak/VIctory)), an Xbox Series compatibility
+layer that runs an Xbox Series title natively on Windows from files you supply yourself.
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
+**This repository contains no game files, code, keys, or assets.** You need your own
+lawfully obtained copy of the title. It is not affiliated with or endorsed by any console
+manufacturer, developer, or publisher.
+
+### What this fork adds on top of `larp-amd`
+- **Native Hor+ `3440×1440` ultrawide output** (`resolution = 3440x1440` in `settings.ini` or `LARP_RESOLUTION=3440x1440`): display mode slot 1 patch, true Hor+ aspect ratio preservation, single-plane back-buffer pool check, sub-4K UI-root layout scaling (`5160×2160` virtual UI), and pause-map cursor/reticle alignment (ported from [ReVIctory](https://github.com/ReTerryDavis/ReVIctory), GPL-3.0-or-later).
+- **Small-upscale & native upscaler presets** (`upscaler_mode` in `settings.ini` / **F10** menu): adds `ultra quality` (`0.77×`), `high quality` (`0.85×`), and `native` (`1.0×`) alongside `quality`, `balanced`, `performance`, and `ultra performance`.
 
 ---
 
@@ -16,7 +21,7 @@ developer or publisher.
 |---|---|
 | **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Required `Larp\` folder structure, `nv-profile`, VRAM presets (`series-s` vs `series-x`), laptop iGPU fix, save transfers, AmericasLauncher |
 | **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Instant fixes for `-2005270523`, `-1073741819` (AMD), `-1073740791` (`WaterTarget`), `-2147483645` (`+0x3e42541`, `+0x247af2d`, etc.) |
-| **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC GTA keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
+| **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC keyboard bindings, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
 | **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
 
