@@ -285,43 +285,34 @@ pub(crate) struct CopyRef<'a> {
     pub(crate) len: u64,
 }
 
-/// Sorted, non-overlapping half-open byte ranges `[from, to)`.
 #[derive(Default)]
-struct Spans(Vec<(u64, u64)>);
+struct Spans(std::collections::BTreeMap<u64, u64>);
 
 impl Spans {
     /// Whether one range holds all of `[from, to)`.
     fn covers(&self, from: u64, to: u64) -> bool {
-        let idx = self.0.partition_point(|&(a, _)| a <= from);
-        idx > 0 && self.0[idx - 1].1 >= to
+        self.0.range(..=from).next_back().is_some_and(|(_, &end)| end >= to)
     }
 
     /// Whether a range shares a byte with `[from, to)`.
     fn meets(&self, from: u64, to: u64) -> bool {
-        let idx = self.0.partition_point(|&(a, _)| a < to);
-        idx > 0 && self.0[idx - 1].1 > from
+        self.0.range(..to).next_back().is_some_and(|(_, &end)| end > from)
     }
 
     fn add(&mut self, mut from: u64, mut to: u64) {
-        let mut start = self.0.partition_point(|&(a, _)| a <= from);
-        if start > 0 && self.0[start - 1].1 >= from {
-            start -= 1;
-            from = self.0[start].0;
-            to = to.max(self.0[start].1);
+        if let Some((&a, &b)) = self.0.range(..=from).next_back()
+            && b >= from
+        {
+            from = a;
+            to = to.max(b);
         }
-        let mut end = start;
-        while end < self.0.len() && self.0[end].0 <= to {
-            to = to.max(self.0[end].1);
-            end += 1;
-        }
-        if start == end {
-            self.0.insert(start, (from, to));
-        } else {
-            self.0[start] = (from, to);
-            if end > start + 1 {
-                self.0.drain(start + 1..end);
+        let inside: Vec<u64> = self.0.range(from..=to).map(|(&a, _)| a).collect();
+        for a in inside {
+            if let Some(b) = self.0.remove(&a) {
+                to = to.max(b);
             }
         }
+        self.0.insert(from, to);
     }
 }
 
@@ -844,12 +835,30 @@ pub(crate) fn retire_submitted<T: 'static>(object: T) {
         .push(RetiredEntry { frame: u64::MAX, stamp: started, object: Retired(Box::new(object)) });
 }
 
-/// Background reaper channel so heavy COM `Release()` drops of completed
-/// uploads/shadows do not stall `larp-relay` or `Host::submit`.
-fn reaper_tx() -> Option<&'static std::sync::mpsc::Sender<Vec<RetiredEntry>>> {
-    static TX: OnceLock<Option<std::sync::mpsc::Sender<Vec<RetiredEntry>>>> = OnceLock::new();
+/// Bounded background reaper for release-only GPU objects (upload buffers,
+/// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
+/// never completion side effects such as `rt::Remake`.
+static RETIRED_RELEASE: Mutex<Vec<(u64, Box<dyn std::any::Any + Send>)>> = Mutex::new(Vec::new());
+
+pub(crate) fn retire_release<T: Send + 'static>(object: T) {
+    let started = STARTED.load(Ordering::Acquire);
+    if started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        drop(object);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    RETIRED_RELEASE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((started, Box::new(object)));
+}
+
+fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<Vec<(u64, Box<dyn std::any::Any + Send>)>>> {
+    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<Vec<(u64, Box<dyn std::any::Any + Send>)>>>> =
+        OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<RetiredEntry>>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(u64, Box<dyn std::any::Any + Send>)>>(64);
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
@@ -872,6 +881,10 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::Sender<Vec<RetiredEntry>>> {
 
 /// Advances two-stage retirements whose frame wait has elapsed and drops what
 /// waited for submissions up to `finished`.
+/// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
+/// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
+/// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled,
+/// falling back to inline drop if the queue is full.
 fn bury(finished: u64) {
     bury_at(crate::frame::current(), STARTED.load(Ordering::Acquire), finished);
 }
@@ -880,27 +893,41 @@ fn bury_at(frame: u64, started: u64, finished: u64) {
     let done: Vec<RetiredEntry> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
-            return;
-        }
-        for entry in retired.iter_mut() {
-            if entry.stamp == 0 && frame >= entry.frame.saturating_add(RETIRE_FRAMES) {
-                entry.stamp = started.max(1);
+            Vec::new()
+        } else {
+            for entry in retired.iter_mut() {
+                if entry.stamp == 0 && frame >= entry.frame.saturating_add(RETIRE_FRAMES) {
+                    entry.stamp = started.max(1);
+                }
             }
+            let (done, keep) = std::mem::take(&mut *retired)
+                .into_iter()
+                .partition(|entry| entry.stamp != 0 && entry.stamp <= finished);
+            *retired = keep;
+            done
+        }
+    };
+    drop(done);
+    let release_done: Vec<(u64, Box<dyn std::any::Any + Send>)> = {
+        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+        if retired.is_empty() {
+            return;
         }
         let (done, keep) = std::mem::take(&mut *retired)
             .into_iter()
-            .partition(|entry| entry.stamp != 0 && entry.stamp <= finished);
+            .partition(|(at, _)| *at <= finished);
         *retired = keep;
         done
     };
-    if done.is_empty() {
+    if release_done.is_empty() {
         return;
     }
     if crate::perf_flags::opt_release_held()
         && let Some(tx) = reaper_tx()
-        && tx.send(done).is_ok()
+        && let Err(std::sync::mpsc::TrySendError::Full(batch) | std::sync::mpsc::TrySendError::Disconnected(batch)) =
+            tx.try_send(release_done)
     {
-        return;
+        drop(batch);
     }
 }
 
@@ -6468,7 +6495,7 @@ impl Host {
                 }
             }
             if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
-                retire((pieces, retired_up, retired_shadows));
+                retire_release((pieces, retired_up, retired_shadows));
             }
         }
         if owned.is_empty() {
@@ -6513,7 +6540,7 @@ impl Host {
             held.push(send.copy);
         }
         if !retired_up.is_empty() {
-            retire(retired_up);
+            retire_release(retired_up);
         }
         keep_small(number, (lease, list), held);
     }
@@ -6851,6 +6878,7 @@ impl Host {
                 }
             }
         };
+        let mut first_list: Option<Small> = None;
         if opt && runs.len() > 1 {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
@@ -6904,12 +6932,11 @@ impl Host {
                 COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
                 return;
             }
-            // Fallback if ID3D12GraphicsCommandList7 cast failed: close unused list.
-            let _ = unsafe { list.Close() };
-            keep_copy(number, (lease, list));
+            // Reuse the already-open base list for the first fallback run.
+            first_list = Some((lease, list));
         }
         for run in &mut runs {
-            let Some((lease, list)) = self.copy_list() else {
+            let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
                 fail(format_args!("no list for the copy queue"));
             };
             // SAFETY: the list's last submission finished; live buffers (the
@@ -10360,6 +10387,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        self._alive.used();
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
             self.clear();
         }
