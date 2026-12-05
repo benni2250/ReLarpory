@@ -72,7 +72,9 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then) and host-dependent RDNA shader codegen settings.
+        // for them then), host-dependent RDNA shader codegen settings, and the
+        // switches whose default differs under Wine (`LARP_LOOP_EXIT`,
+        // `LARP_JOIN_EDGES`).
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
             u8::from(larp_shader::emit::bvh_fences_enabled()),
@@ -85,6 +87,8 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::f16_nearest()),
             u8::from(larp_shader::emit::smart_barrier()),
             u8::from(larp_shader::emit::wave32_relax()),
+            u8::from(larp_shader::emit::loop_exit()),
+            u8::from(larp_shader::emit::join_edges()),
         ]);
         // And the programs whose heap indices are marked non-uniform: their default list
         // depends on the host (RDNA 2), not only on LARP_HEAP_NONUNIFORM.
