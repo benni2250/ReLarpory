@@ -28,6 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
+mod audio_class;
 mod host;
 pub mod modules;
 pub mod mousehook;
