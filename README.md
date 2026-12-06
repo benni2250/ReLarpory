@@ -1,6 +1,6 @@
-# ReLarpory (AMD + Hor+ Ultrawide Fork)
+# ReLarpory — AMD RDNA 3 + Hor+ Ultrawide + Low-Overhead CPU/GPU Fork
 
-A fork of [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) (based on
+A high-performance fork of [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) (based on
 [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) and
 [Marvisak/VIctory](https://github.com/Marvisak/VIctory)), an Xbox Series compatibility
 layer that runs an Xbox Series title natively on Windows from files you supply yourself.
@@ -9,13 +9,29 @@ layer that runs an Xbox Series title natively on Windows from files you supply y
 lawfully obtained copy of the title. It is not affiliated with or endorsed by any console
 manufacturer, developer, or publisher.
 
+---
+
+### Highlights & Measured Performance
+
+Measured on **AMD Radeon RX 7900 XT (20 GB) + Ryzen 9 7900X** at **3440×1440 Hor+ Borderless**, **Hardware Ray Tracing ON**, **FSR 4.1.2 Balanced**, zero visual compromises:
+
+| Area | ReLarpory Result |
+|---|---|
+| **GPU pipeline wait** | **`0.00 ms` median (`0.03–0.06 ms` avg)** via inline graphics uploads, fused `CARD_COMPARE_AND_FETCH`, async 5s sweeps, and targeted RT/`card_before` UAV barriers |
+| **Heavy-scene submit CPU (`>9k` draws)** | **`8.30 ms` `preparing`** (`0.76 ms`/1k draws, down `-16.6%` before the latest lock-free `HostHeap`/`List.state`/`watch` pass) |
+| **World gameplay framerate** | **`46.0 FPS` med** (3k–6k draws) · **`37.3–37.9 FPS`** (6k–9k draws) · **`31.5 FPS` med** (`>9k–11k` draws) |
+| **Process RAM footprint** | **`9.1–10.7 GB` flat** (`~1,020 MB` host copies, `0 MB` snapshots) with placed-view & ownerless-view leak fixes |
+| **Warm startup & stability** | **`~12 s`** to load 89,458 cached PSOs (`0` rebuilt) · **`0` crashes**, **`0` runtime errors**, decoupled XMA/mixer audio |
+
+---
+
 ### What this fork adds on top of `larp-amd`
 - **Native Hor+ ultrawide outputs** (`2560x1080`, `3440x1440`, `3840x1600`, `5120x1440` via `resolution = ...` in `settings.ini` or `LARP_RESOLUTION=...`): display mode slot 1 patch, true Hor+ aspect ratio preservation, single-plane back-buffer pool check, sub-4K UI-root layout scaling (`2160 / height`), pause-map cursor/reticle alignment (ported from [ReVIctory](https://github.com/ReTerryDavis/ReVIctory), GPL-3.0-or-later), plus the `3440×1440` decal quad projection fix (`e4a9f58e3acfcf7b`, `#271`) eliminating black 8×8 ground tiles.
 - **Small-upscale & native upscaler presets** (`upscaler_mode` in `settings.ini` / **F10** menu): adds `native` (`1.0×`), `high quality` (`0.85×`), `ultra quality` (`0.77×`), and `fine quality` (`0.72×`) alongside `quality`, `balanced`, `performance`, and `ultra performance`.
 - **RDNA 3 / AMD shader compiler optimizations & accuracy (`larp-shader`)**: RDNA 3 wave32 relaxation (`LARP_WAVE32_RELAX`, default on for RDNA 3+), AMD register-pressure loop reductions (`LARP_LOOP_EXIT` & `LARP_JOIN_EDGES`, `#247`), hardware `Ubfe`/`Ibfe` bitfield extract and `binary.i32` integer `min`/`max`/`med3` intrinsics, uniform `WaveReadLaneFirst` CSE, non-speculative LICM, struct/aligned `rawBufferLoad` coalescing, common host-table read hoisting, `FMad` fusion, exact range/`i64`/bounded integer folds, cross-page 64 KiB load/store resolution (`#320`), exact `d16` integer-view & UNORM/SNORM rounding (`#240`), and RDNA 2 heap-indexing guards (`LARP_HEAP_FIRST_LANE` pixel-only, `LARP_HEAP_NONUNIFORM`).
 - **GPU runtime, CPU hot-path, audio & stability improvements (`larp-gpu` / `larp-hle`)**:
   - **Audio & long-session stability**: decoupled mixer/XMA locks (`8b333a9`, `009a819`), `LARP_AUDIO_LOCK` APU working-set lock, placed-view / `draw::Built` / `PLACED_RAW` / ownerless-view heap leak fixes (`LARP_OWNERLESS_VIEWS`), async 5-second resource sweeps without GPU pipeline drains, low-4 GiB graphics-heap reservation (`LARP_LOW_WINDOW_MB`, `#385`), high-performance enhanced-barrier adapter selection (`#852`), `LARP_EVEN_PACING=1`, DualSense trigger release on exit (`#875`), instruction-cache flushes for generated thunks, truncated pipeline-stream rejection, and null-UAV raw/typed matching.
-  - **CPU recording & submit-thread speedups**: submission-level `object_written` and `Step::GpuWrite` deduplication, lock-free `Shadow::has_pending` & `Resource::made`, `RwLock` `VIEWS`, atomic `typed_store`, `HostHeap::buffer_slot_freed` bitset guard, cached RTV/DSV heap starts & texture metadata, direct `ID3D12GraphicsCommandList7` dispatch/bounds/resolve/write calls, stack-allocated legacy barriers, PSO bind dedup, sort-and-cluster `copy_runs`, lock-free `pieces::take`, `RwLock` write-watch journal & `FastMap` scratch reuse (`#306`), sharded `HostHeap::made`, WC stride-flush mirror, batched list reuse, and non-blocking `release_held` + bounded background COM reaper (`#185`).
+  - **CPU recording & submit-thread speedups**: lock-free `List.state`/`uploads` recording access, 100% lock-free `HostHeap` buffer/changed bitsets + 2nd-level summary bitmap, single-seqlock `State::stand` descriptor reads + `stage_lists` scratch reuse + inline `SmallWords` root constants, precomputed `Pipeline::skipped` & `HostPipeline::group_base`, batched `DRAWN`/`DISPATCHED`/slot counters, reservation-grouped `watch::ask_once` + zero-alloc `watch::with_writes` + sparse `Shadow::copy_stale`, atomic `wide` worker completion + streamlined `Batch::flush`, O(1) `declared_writes`/`card_before` + coalesced `dirty`/`copies` graphics submission, submission-level `object_written` & `Step::GpuWrite` dedup, lock-free `Shadow::has_pending` & `Resource::made`, `RwLock` `VIEWS`, atomic `typed_store`, cached RTV/DSV/texture metadata, direct `ID3D12GraphicsCommandList7` calls, stack-allocated legacy barriers, PSO bind dedup, `#306` (`copy_runs`, lock-free `pieces::take`, `RwLock` journal), and `#185` (sharded `HostHeap::made`, WC stride mirror, batched list reuse, non-blocking `release_held` + bounded COM reaper).
   - **GPU barrier & pass optimizations**: inline graphics-queue uploads (`LARP_INLINE_COPY_KB`, default `2048` KiB), fused single-pass `CARD_COMPARE_AND_FETCH` with parallel LDS tree reduction, targeted RT and `card_before` UAV barriers, depth-twin `DISCARD` skip + pass-state hoisting, two-stage 3-frame resource retirement & 3-frame texture linger, disjoint GPU readback preservation (`#301`), `Wait32BitValueX` guest mask (`#259`), BC7 dictionary fix, frame-82 audio stall fix, save/storage/suspend safety (`#274`–`#277`), and one-time LUT/decoration pipeline protection (`#335`).
 - **Pipeline cache & QoL upgrades**: adapter/driver-scoped Windows PSO blob folders (`#376`), memory-capped & compute-first compilation workers (`LARP_PIPELINE_HOLD_PRIORITY`, `LARP_PRELOAD=1` flush), custom cache folder (`LARP_PIPELINE_CACHE_DIR` / `pipeline_cache_dir`, `#512`), shared shader-container catalog storage (`#290`), minute-by-minute memory diagnostics (`LARP_MEMORY_ORPHANS=1`, `#468`), opt-in intro/movie skipping (`LARP_SKIP_INTRO=1`, `LARP_SKIP_BINK=1`, `#309`), and NVIDIA 616.x compiler OOM workaround (`#452`).
 - **Stutter-free & Ryzen-friendly launcher templates** (`scripts/package/`): exposes `pipeline_wait_ms` (`LARP_PIPELINE_WAIT_MS`, set to `8` ms in `options.ini` to prevent mid-gameplay compile hitches), `preload_threads` (`LARP_PRELOAD_THREADS`, `max`), and `dstorage_workers` (`LARP_DSTORAGE_WORKERS`) in `options.ini` and `bin/launch.ps1`.
@@ -34,11 +50,11 @@ manufacturer, developer, or publisher.
 
 ---
 
-## Repository & Prebuilt Binary
+## Repository, Releases & Prebuilt Binary
 
-| Version | Branch / Binary | Direct Source ZIP |
+| Version | Branch / Downloads | Direct Source ZIP |
 |---|---|---|
-| **ReLarpory (Recommended)** | [`main`](https://github.com/benni2250/ReLarpory/tree/main) / [**Prebuilt `bin/ReLarpory.exe`**](bin/ReLarpory.exe) | [Download Source (.zip)](https://github.com/benni2250/ReLarpory/archive/refs/heads/main.zip) |
+| **ReLarpory (Recommended)** | [**Releases**](https://github.com/benni2250/ReLarpory/releases) · [`main`](https://github.com/benni2250/ReLarpory/tree/main) · [**Prebuilt `bin/ReLarpory.exe`**](bin/ReLarpory.exe) | [Download Source (.zip)](https://github.com/benni2250/ReLarpory/archive/refs/heads/main.zip) |
 | **Upstream `larp-amd`** | [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) | — |
 | **Upstream `larp`** | [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) | — |
 
