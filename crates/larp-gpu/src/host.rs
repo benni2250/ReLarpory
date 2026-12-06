@@ -1583,11 +1583,15 @@ fn create() -> windows::core::Result<Host> {
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 rdna2,
                 heap_first_lane = larp_shader::emit::heap_first_lane(),
+                heap_nonuniform = ?larp_shader::emit::heap_nonuniform_programs()
+                    .iter()
+                    .map(|h| format!("{h:016x}"))
+                    .collect::<Vec<_>>(),
                 rdna_float = larp_shader::emit::rdna_float(),
                 fast_math = format_args!("{:#x}", larp_shader::emit::fast_math()),
                 native_fp16 = larp_shader::emit::native_fp16(),
                 smart_barrier = larp_shader::emit::smart_barrier(),
-                "host device: AMD GPU detected (RDNA native shader codegen active; LARP_HEAP_FIRST_LANE enabled for all AMD)"
+                "host device: AMD GPU detected (RDNA native shader codegen active; LARP_HEAP_FIRST_LANE enabled for pixel programs)"
             );
         }
         tracing::info!("host device: D3D12 device made");

@@ -93,6 +93,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_F16_NEAREST",
     "LARP_FAST_MATH",
     "LARP_HEAP_FIRST_LANE",
+    "LARP_HEAP_NONUNIFORM",
     "LARP_HOST_WAVE",
     "LARP_LOOP_REPORT",
     "LARP_MESH_COUNTS",
