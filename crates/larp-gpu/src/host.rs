@@ -206,6 +206,29 @@ fn keep_copy(number: u64, (lease, list): Small) {
 /// queue goes behind them ([`Host::behind_copies`]).
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Inline buffer copies were sent on the graphics queue
+/// ([`Host::flush_inline_copies`]) since the last fence handoff: if a later
+/// upload falls back to the copy queue or a submission runs on the compute
+/// queue, it signals and waits on `tiles_fence` to preserve strict FIFO order.
+static INLINE_COPY_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static INLINE_COPY_SIGNALLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static INLINE_COPY_COMPUTE_WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Maximum total bytes of per-submission buffer copies (`heapfeed`,
+/// `small_send`, `pieces_send`) routed inline onto the graphics queue to
+/// avoid cross-engine SDMA `copy_queue` semaphore stalls (`LARP_INLINE_COPY_KB`,
+/// default 2048 KiB = 2 MiB; 0 disables inline routing).
+fn inline_copy_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let kb = std::env::var("LARP_INLINE_COPY_KB")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(2048);
+        kb.saturating_mul(1024)
+    })
+}
+
 /// Since the last frame line: host submissions whose queue was to go behind
 /// copies of the copy queue it was not behind yet ([`Host::behind_copies`]),
 /// and of them those for which the copy queue had not reached them (a wait
@@ -6144,7 +6167,7 @@ impl Host {
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
-    fn small_send(&self, number: u64) {
+    fn small_send(&self, number: u64, inline: Option<&mut Vec<CopyUp>>) {
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
         if owned.is_empty() {
@@ -6163,7 +6186,7 @@ impl Host {
                     len: send.len,
                 })
                 .collect();
-            self.copy_send(number, &copies);
+            self.queue_copies(number, copies, inline);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
@@ -6257,10 +6280,101 @@ impl Host {
     /// are used again once submission `number` has finished; what they read
     /// and write (the upload buffers and the destinations) is the caller's
     /// to keep until then.
+    /// Queues `copies` for inline execution on the graphics queue when total
+    /// bytes stay within [`inline_copy_limit`] and nothing is already pending
+    /// unsignalled on `copy_queue`; otherwise flushes any earlier inline batch
+    /// first and falls back to [`Host::copy_send`] on `copy_queue`.
+    pub(crate) fn queue_copies(&self, number: u64, copies: Vec<CopyUp>, inline: Option<&mut Vec<CopyUp>>) {
+        if copies.is_empty() {
+            return;
+        }
+        let Some(inline) = inline else {
+            self.copy_send(number, &copies);
+            return;
+        };
+        let limit = inline_copy_limit();
+        let incoming: u64 = copies.iter().map(|c| c.len).sum();
+        let pending: u64 = inline.iter().map(|c| c.len).sum();
+        if limit > 0
+            && !COPIES_UNSIGNALLED.load(Ordering::Relaxed)
+            && pending.saturating_add(incoming) <= limit
+        {
+            inline.extend(copies);
+            return;
+        }
+        if !inline.is_empty() {
+            let prev = std::mem::take(inline);
+            self.flush_inline_copies(number, &prev);
+        }
+        self.copy_send(number, &copies);
+    }
+
+    /// Executes batched small/medium buffer uploads directly on the graphics
+    /// queue in a single command list, avoiding cross-engine SDMA `copy_queue`
+    /// semaphore stalls while preserving exact write ordering.
+    fn flush_inline_copies(&self, number: u64, copies: &[CopyUp]) {
+        let _zone = larp_tracy::zone!("inline_copy_send");
+        if copies.is_empty() {
+            return;
+        }
+        // Stay behind any earlier copy-queue batch that the graphics queue has
+        // not yet waited on (no-op when copy_sent <= copy_waited[GRAPHICS]).
+        self.behind_copies(crate::queues::GRAPHICS);
+        let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
+        let runs = copy_runs(&places);
+        if runs.is_empty() {
+            return;
+        }
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no host list for inline buffer copies"));
+        };
+        crate::cardzones::layer(&list, true, "layer: inline buffer copies");
+        // SAFETY: the list's last submission finished; live buffers (the
+        // callers keep them until this submission has finished).
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                crate::barriers::uav_before_copy(&list, false);
+                for (run_idx, run) in runs.iter().enumerate() {
+                    if run_idx > 0 {
+                        crate::barriers::copy_between(&list);
+                    }
+                    for copy in run.iter().map(|&i| &copies[i]) {
+                        list.CopyBufferRegion(&copy.to, copy.at, &copy.from, copy.offset, copy.len);
+                    }
+                }
+                crate::barriers::copy_to_all(&list);
+                crate::cardzones::layer_close(&list);
+                list.Close()?;
+                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            fail(format_args!("inline buffer copies could not be sent ({e})"));
+        }
+        keep_small(number, (lease, list), Vec::new());
+        self.card_sent(crate::queues::GRAPHICS);
+        self.sends_made.store(true, Ordering::Relaxed);
+        INLINE_COPY_UNSIGNALLED.store(true, Ordering::Relaxed);
+        for run in &runs {
+            for copy in run.iter().map(|&i| &copies[i]) {
+                COPY_COUNTS[2 * copy.class as usize].fetch_add(1, Ordering::Relaxed);
+                COPY_COUNTS[2 * copy.class as usize + 1].fetch_add(copy.len, Ordering::Relaxed);
+            }
+        }
+    }
+
     pub(crate) fn copy_send(&self, number: u64, copies: &[CopyUp]) {
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
             return;
+        }
+        if INLINE_COPY_UNSIGNALLED.swap(false, Ordering::AcqRel) {
+            self.geometry_tiles_sent();
+            INLINE_COPY_SIGNALLED.store(self.tiles_sent.load(Ordering::Relaxed), Ordering::Release);
+        }
+        if INLINE_COPY_SIGNALLED.load(Ordering::Acquire) > 0 {
+            self.copies_behind_tiles();
         }
         let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
         for run in copy_runs(&places) {
@@ -6302,6 +6416,23 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
+        if queue != crate::queues::GRAPHICS {
+            if INLINE_COPY_UNSIGNALLED.swap(false, Ordering::AcqRel) {
+                self.geometry_tiles_sent();
+                INLINE_COPY_SIGNALLED.store(self.tiles_sent.load(Ordering::Relaxed), Ordering::Release);
+            }
+            let inline_val = INLINE_COPY_SIGNALLED.load(Ordering::Acquire);
+            if inline_val > INLINE_COPY_COMPUTE_WAITED.load(Ordering::Relaxed) {
+                INLINE_COPY_COMPUTE_WAITED.store(inline_val, Ordering::Relaxed);
+                // SAFETY: a plain query; `inline_val` was signalled on GRAPHICS above.
+                if unsafe { self.tiles_fence.GetCompletedValue() } < inline_val {
+                    if let Err(e) = unsafe { self.queues[queue].Wait(&self.tiles_fence, inline_val) } {
+                        fail(format_args!("a host queue could not wait for inline buffer copies ({e})"));
+                    }
+                    crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+                }
+            }
+        }
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
@@ -6343,16 +6474,47 @@ impl Host {
     /// so far go out first here, which holds those of every copy taken (a
     /// piece takes its chunks before its bytes are queued), and the copy
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
-    fn pieces_send(&self, number: u64) {
+    fn pieces_send(&self, number: u64, inline: Option<&mut Vec<CopyUp>>) {
         let _zone = larp_tracy::zone!("pieces_send");
         let copies = crate::pieces::take();
         if copies.is_empty() {
             return;
         }
         crate::sparse::send(self);
-        self.copies_behind_tiles();
-        self.copy_send(number, &copies);
         crate::pieces::sent(&copies);
+        let limit = inline_copy_limit();
+        let incoming: u64 = copies.iter().map(|c| c.len).sum();
+        let use_inline = inline.as_ref().is_some_and(|buf| {
+            let pending: u64 = buf.iter().map(|c| c.len).sum();
+            limit > 0
+                && !COPIES_UNSIGNALLED.load(Ordering::Relaxed)
+                && pending.saturating_add(incoming) <= limit
+        });
+        if use_inline
+            && let Some(inline) = inline
+        {
+            // `sparse::send` already executed tile mappings on GRAPHICS; inline
+            // copies run behind them on GRAPHICS with zero cross-engine waits.
+            for c in &copies {
+                inline.push(CopyUp {
+                    class: c.class,
+                    to: c.to.clone(),
+                    from: c.from.clone(),
+                    offset: c.offset,
+                    at: c.at,
+                    len: c.len,
+                });
+            }
+        } else {
+            if let Some(inline) = inline
+                && !inline.is_empty()
+            {
+                let prev = std::mem::take(inline);
+                self.flush_inline_copies(number, &prev);
+            }
+            self.copies_behind_tiles();
+            self.copy_send(number, &copies);
+        }
         // Until this submission has finished (it is counted started), whose
         // queue runs behind the copies: the upload memory, and the buffer
         // written (a piece's own buffer is let go when its piece's release
@@ -8881,10 +9043,12 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
+        let allow_inline = queue == crate::queues::GRAPHICS;
+        let mut inline_copies: Vec<CopyUp> = Vec::new();
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission.
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
-        self.pieces_send(this_submission);
+        self.pieces_send(this_submission, allow_inline.then_some(&mut inline_copies));
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
@@ -8920,18 +9084,20 @@ impl Host {
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::shadow::owned_sends_waiting() {
-            self.small_send(this_submission);
+            self.small_send(this_submission, allow_inline.then_some(&mut inline_copies));
         }
         // The fed heap's copies (`crate::heapfeed`), whichever threads
-        // queued them: to the copy queue, and this submission's lists behind
-        // them where they are sent ([`Host::behind_copies`]).
+        // queued them: batched inline on graphics when small, else copy queue.
         if crate::heapfeed::queued() {
-            crate::heapfeed::send(self, this_submission);
+            crate::heapfeed::send(self, this_submission, allow_inline.then_some(&mut inline_copies));
         }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
+        if !inline_copies.is_empty() {
+            self.flush_inline_copies(this_submission, &inline_copies);
+        }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown, queue);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {

@@ -1664,10 +1664,10 @@ pub(crate) fn queued() -> bool {
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
-/// to the copy queue (`Host::copy_send`), in the order queued, the staging
-/// pieces taken by `number`. The submission's queue goes behind them where
-/// its lists are sent (`Host::behind_copies`).
-pub(crate) fn send(host: &crate::host::Host, number: u64) {
+/// inline onto the graphics queue when small/medium (`Host::queue_copies`), or
+/// to the copy queue (`Host::copy_send`) for large uploads, in the order
+/// queued, the staging pieces taken by `number`.
+pub(crate) fn send(host: &crate::host::Host, number: u64, inline: Option<&mut Vec<CopyUp>>) {
     let (spare_bytes, spare_spans) = {
         let mut s = SPARE_SMALL.lock().unwrap_or_else(|e| e.into_inner());
         (std::mem::take(&mut s.0), std::mem::take(&mut s.1))
@@ -1798,7 +1798,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         lie(&copies);
     }
     if !copies.is_empty() {
-        host.copy_send(number, &copies);
+        host.queue_copies(number, copies, inline);
     }
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.

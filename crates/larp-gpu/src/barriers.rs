@@ -389,6 +389,32 @@ pub(crate) fn uav_before_copy(list: &ID3D12GraphicsCommandList, is_compute: bool
     }
 }
 
+/// Global enhanced barrier ordering overlapping `CopyBufferRegion` runs inside
+/// a single inline graphics-queue upload list.
+pub(crate) fn copy_between(list: &ID3D12GraphicsCommandList) {
+    let g = Global {
+        sync: [SYNC_COPY, SYNC_COPY],
+        access: [ACCESS_COPY_DEST, ACCESS_COPY_DEST],
+    };
+    match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => record(&list7, &[g], &[]),
+        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    }
+}
+
+/// Global enhanced barrier making inline graphics-queue `CopyBufferRegion`
+/// writes visible to all subsequent vertex/index/constant/shader/RT reads.
+pub(crate) fn copy_to_all(list: &ID3D12GraphicsCommandList) {
+    let g = Global {
+        sync: [SYNC_COPY, SYNC_ALL],
+        access: [ACCESS_COPY_DEST, ACCESS_COMMON],
+    };
+    match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => record(&list7, &[g], &[]),
+        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    }
+}
+
 /// The barriers that take the whole of a depth texture from the common
 /// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),
