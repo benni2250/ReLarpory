@@ -57,6 +57,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_HEAP_FIRST_LANE` | `0`, `1` | `1` (AMD) | Reads non-constant pixel-shader heap indices via `WaveReadLaneFirst` on AMD GPUs (`0` disables). |
 | `LARP_HEAP_NONUNIFORM` | `default`, `on`, `off`, `<hashes>` | `3e28ebd6128bd351` (RDNA 2) | Marks non-constant heap indices `NonUniformResourceIndex` for listed 16-hex-char compute shader hashes (defaults to `3e28ebd6128bd351` on RDNA 2). |
 | `LARP_INLINE_COPY_KB` | `<KiB>` (e.g. `2048`, `0`) | `2048` | Max per-submission buffer upload batch (KiB) executed inline on the graphics queue to avoid copy-queue semaphore stalls (`0` disables inline copies). |
+| `LARP_LOW_WINDOW_MB` | `<MiB>`, `0` | `256` | Address space below 4 GiB kept from the start of a run for the title's 32-bit graphics heap (about 185 MB in one piece). Without it, what the process loads before the title asks can leave no stretch that big and the title stops at boot (`0x80000003` at `+0x19f4f58`, #385). `0` = none kept. |
 | `LARP_LEAVE_OUT` | `<hash1>,<hash2>` | unset | Comma-separated 16-hex-char shader hashes whose pipelines should be skipped. |
 | `LARP_PRELOAD_THREADS` | `low`, `medium`, `high`, `max`, `<1..32>` | `high` (75%) | Worker thread count for background shader/pipeline compilation. |
 | `LARP_PIPELINE_WAIT_MS` | `<ms>` (e.g. `8`) | `0` (off) | Opt-in per-frame wait budget (ms) for non-lasting graphics pipelines to eliminate shader-compilation hitches while driving. |
