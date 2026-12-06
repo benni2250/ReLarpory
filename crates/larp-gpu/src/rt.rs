@@ -2953,6 +2953,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array.
     let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
+    // Upload the BLAS address/offset lookup tables once per batch and hoist the
+    // compute PSO bind + leading UAV barrier outside the per-TLAS loop.
+    let mut shared_live: Option<(u64, u64, u32, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = None;
+    let mut seen_arrays: Vec<u64> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -2968,44 +2972,65 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         else {
             continue;
         };
-        let live = live();
-        let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
-        let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
-        ready.copies.instances.bind(l);
+        if shared_live.is_none() {
+            let live = live();
+            let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
+            let ranges = live.ranges.clone();
+            let bytes = (table.len() as u64 * 8).max(16);
+            let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
+            // SAFETY: `bytes` of upload memory the list holds; the table fits.
+            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
+            let bytes = (offsets.len() as u64 * 4).max(16);
+            let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
+            // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
+            unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+            #[cfg(feature = "diagnostics")]
+            count_instances(&job.described, table, offsets);
+            ready.copies.instances.bind(l);
+            // The array may be written again in place: after any earlier dispatch on
+            // this list that read it (one barrier before the batch; re-emitted below
+            // only if the same array appears twice in one batch).
+            // SAFETY: an open list.
+            unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+            l.keep(&ready.counts);
+            shared_live = Some((table_gpu, offsets_gpu, (table.len() / 2) as u32, holds, ranges));
+        } else {
+            #[cfg(feature = "diagnostics")]
+            {
+                let live = live();
+                count_instances(&job.described, &live.table, &live.offsets);
+            }
+        }
+        let Some((table_gpu, offsets_gpu, table_pairs, holds, ranges)) = shared_live.as_ref() else {
+            continue;
+        };
         l.hold(Box::new(array.clone()));
-        #[cfg(feature = "diagnostics")]
-        count_instances(&job.described, table, offsets);
         let array_gpu = ready.copies.gpu + array.at;
+        let repeated_array = seen_arrays.contains(&array_gpu);
+        if !repeated_array {
+            seen_arrays.push(array_gpu);
+        }
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, 0];
+            let constants = [job.count, *table_pairs, bias, 0];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
-            l.list.SetComputeRootShaderResourceView(2, table_gpu);
-            l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
+            l.list.SetComputeRootShaderResourceView(2, *table_gpu);
+            l.list.SetComputeRootShaderResourceView(3, *offsets_gpu);
             l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
             l.list.SetComputeRootUnorderedAccessView(
                 5,
                 ready.counts.GetGPUVirtualAddress() + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
-            // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list.ResourceBarrier(&[uav_barrier()]);
+            if repeated_array {
+                l.list.ResourceBarrier(&[uav_barrier()]);
+            }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
-        l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
-        tables.push((k, out.clone(), holds, ranges));
+        tables.push((k, out.clone(), holds.clone(), ranges.clone()));
         written.push(out);
     }
     if !written.is_empty() {
@@ -3364,15 +3389,10 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; the builds above were already followed by a UAV barrier,
-        // so only the transition to COPY_SOURCE is needed here.
-        unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-            ]);
-        }
         l.keep(&post.resource);
     }
+    let mut transitioned = false;
+    let mut copied_any = false;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3407,16 +3427,33 @@ fn give_sizes(
                 C[C_POST_NO_COPY].fetch_add(1, Ordering::Relaxed);
                 continue;
             };
+            if !transitioned {
+                // SAFETY: an open list; the builds above were already followed by a UAV barrier,
+                // so only the transition to COPY_SOURCE is needed before the first GPU copy.
+                unsafe {
+                    l.list.ResourceBarrier(&[transition(
+                        &post.resource,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                }
+                transitioned = true;
+            }
             copy.refresh(l, dest, 8, Ask::sized(Who::RtRange, 8));
             copy.gpu_writes(l, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            copied_any = true;
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    if copied_any {
+        // SAFETY: an open list; orders the post-build copy writes above before
+        // subsequent work (when no copy ran, `record_jobs` already emitted a
+        // UAV barrier immediately after `BuildRaytracingAccelerationStructure`).
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    }
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
