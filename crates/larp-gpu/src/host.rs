@@ -8319,11 +8319,18 @@ impl Host {
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
-            crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
-            marks.push(self.signal(submitted, queue)?);
-            crate::queues::marked(queue);
+            if end > start {
+                crate::cardzones::sending(self, queue);
+                // SAFETY: closed lists and our queue.
+                unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+                marks.push(self.signal(submitted, queue)?);
+                crate::queues::marked(queue);
+            } else if let Some(&prev) = marks.last() {
+                marks.push(prev);
+            } else {
+                marks.push(self.signal(submitted, queue)?);
+                crate::queues::marked(queue);
+            }
             start = end;
         }
         let last = self.send_lists(submitted, queue, &lists[start..])?;
