@@ -57,8 +57,10 @@ const TARGET_SLOTS: u32 = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
 /// once. The heaps are released when the thread ends; the host device,
 /// static, outlives them.
 struct TargetViews {
-    rtvs: ID3D12DescriptorHeap,
-    dsvs: ID3D12DescriptorHeap,
+    _rtvs: ID3D12DescriptorHeap,
+    _dsvs: ID3D12DescriptorHeap,
+    rtv_start: D3D12_CPU_DESCRIPTOR_HANDLE,
+    dsv_start: D3D12_CPU_DESCRIPTOR_HANDLE,
 }
 
 thread_local! {
@@ -10665,13 +10667,24 @@ impl Host {
                     }
                     .unwrap_or_else(|e| fail(format_args!("no heap for a thread's target views ({e})")))
                 };
+                let rtvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGET_SLOTS);
+                let dsvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
+                // SAFETY: plain queries of freshly created heaps; handles stay valid
+                // for the lifetime of `_rtvs` / `_dsvs`.
+                let (rtv_start, dsv_start) = unsafe {
+                    (
+                        rtvs.GetCPUDescriptorHandleForHeapStart(),
+                        dsvs.GetCPUDescriptorHandleForHeapStart(),
+                    )
+                };
                 TargetViews {
-                    rtvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGET_SLOTS),
-                    dsvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1),
+                    _rtvs: rtvs,
+                    _dsvs: dsvs,
+                    rtv_start,
+                    dsv_start,
                 }
             });
-            // SAFETY: plain queries of live heaps.
-            unsafe { (views.rtvs.GetCPUDescriptorHandleForHeapStart(), views.dsvs.GetCPUDescriptorHandleForHeapStart()) }
+            (views.rtv_start, views.dsv_start)
         })
     }
 
@@ -10705,6 +10718,43 @@ impl Host {
                 None
             }
             _ => resource,
+        };
+        // SAFETY: a slot of this thread's heap and a live resource, or none
+        // with a description (a typed null view).
+        unsafe {
+            let mut handle = self.target_views().0;
+            handle.ptr += (slot * self.rtv_size) as usize;
+            self.device
+                .CreateRenderTargetView(resource, desc.map(|d| d as *const _), handle);
+            handle
+        }
+    }
+
+    /// Same as [`Host::rtv`], using cached bounds from `HostTexture` so
+    /// render-target binds and clears skip `ID3D12Resource::GetDesc()`.
+    pub(crate) fn rtv_for(
+        &self,
+        slot: u32,
+        copy: &crate::resource::HostTexture,
+        desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
+    ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        debug_assert!(slot < TARGET_SLOTS, "render target slot {slot}");
+        let slot = slot % TARGET_SLOTS;
+        let (mips, depth) = copy.bounds();
+        let resource = match desc {
+            Some(d)
+                if !crate::descriptor::host::in_texture_bounds(
+                    &copy.texture,
+                    mips,
+                    depth,
+                    &crate::descriptor::host::view_words(d),
+                    2,
+                    true,
+                ) =>
+            {
+                None
+            }
+            _ => Some(&copy.texture),
         };
         // SAFETY: a slot of this thread's heap and a live resource, or none
         // with a description (a typed null view).

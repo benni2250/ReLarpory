@@ -1299,8 +1299,15 @@ impl HostHeap {
     /// does a slot written, and whatever looks at it then finds no view
     /// there. Counted.
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
-        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
         FREED_SLOTS[0].fetch_add(1, Relaxed);
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        if crate::perf_flags::opt_view_mirror()
+            && self.is_buffer.get(word).is_some_and(|w| w.load(Acquire) & bit == 0)
+        {
+            return;
+        }
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
             self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
@@ -1362,13 +1369,13 @@ impl HostHeap {
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
             if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+                w.fetch_or(bit, std::sync::atomic::Ordering::Release);
             }
             buffers.insert(index);
             true
         } else {
             if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+                w.fetch_and(!bit, std::sync::atomic::Ordering::Release);
             }
             buffers.remove(&index)
         };
@@ -2950,8 +2957,21 @@ fn buffer_uav(
 pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    let mips = u32::from(d.MipLevels).max(1);
-    let depth = u32::from(d.DepthOrArraySize).max(1);
+    in_texture_bounds(texture, u32::from(d.MipLevels), u32::from(d.DepthOrArraySize), words, at, unordered)
+}
+
+/// Same check as [`in_texture`], using cached `(mips, depth_or_array)` from
+/// `HostTexture` so RTV/DSV binds skip `ID3D12Resource::GetDesc()`.
+pub(crate) fn in_texture_bounds(
+    texture: &ID3D12Resource,
+    mips: u32,
+    depth_or_array: u32,
+    words: &[u32; 10],
+    at: usize,
+    unordered: bool,
+) -> bool {
+    let mips = mips.max(1);
+    let depth = depth_or_array.max(1);
     let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
     let dimension = words[1];
     let ok = if unordered {
@@ -2977,6 +2997,8 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
     if !ok {
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            // SAFETY: a live resource (slow path only).
+            let d = unsafe { texture.GetDesc() };
             tracing::warn!(
                 unordered,
                 view = ?words,
@@ -3078,10 +3100,14 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
 
 /// Whether the host supports typed unordered access views in `format`.
 fn typed_store(format: u32) -> bool {
-    static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
-        return ok;
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    // 0 = unknown, 1 = unsupported, 2 = supported (all DXGI formats are < 256).
+    static KNOWN: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
+    if let Some(slot) = KNOWN.get(format as usize) {
+        let cached = slot.load(Relaxed);
+        if cached != 0 {
+            return cached == 2;
+        }
     }
     let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
         Format: DXGI_FORMAT(format as i32),
@@ -3099,7 +3125,9 @@ fn typed_store(format: u32) -> bool {
         .is_ok()
             && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
     });
-    known.push((format, ok));
+    if let Some(slot) = KNOWN.get(format as usize) {
+        slot.store(if ok { 2 } else { 1 }, Relaxed);
+    }
     ok
 }
 

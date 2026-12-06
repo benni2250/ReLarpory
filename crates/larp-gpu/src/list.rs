@@ -1669,11 +1669,8 @@ extern "system" fn resolve(
         )
     {
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -1735,8 +1732,8 @@ extern "system" fn clear_rtv(
     else {
         return;
     };
-    let (Some(texture), Some(host)) = (
-        crate::resource::host_resource(record.resource),
+    let (Some(copy), Some(host)) = (
+        crate::resource::host_texture_ref(record.resource),
         crate::host::host(),
     ) else {
         return;
@@ -1752,7 +1749,7 @@ extern "system" fn clear_rtv(
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         // SAFETY: a live resource.
-        let d = unsafe { texture.GetDesc() };
+        let d = unsafe { copy.texture.GetDesc() };
         format!(
             "clear colour of {:#x} {}x{} f{} to {color:?}, {count} rectangles",
             record.resource as usize, d.Width, d.Height, d.Format.0
@@ -1761,7 +1758,7 @@ extern "system" fn clear_rtv(
     #[cfg(feature = "diagnostics")]
     crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
     const RENDER_TARGET: u32 = 0x4;
-    let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
+    let rtv = host.rtv_for(0, copy, record.desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
