@@ -407,6 +407,10 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    /// `(list_id, pso_ptrs)` already registered via `list.used_pipeline` /
+    /// `list.keep(&p.pso)` / `list.keep(&p.root)` on the current host list:
+    /// skips mutex locks and BTreeSet string lookups on repeated PSO binds.
+    noted_pipelines: (u64, crate::host::FastSet<usize>),
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -1857,11 +1861,7 @@ fn view_bias(
     if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
         return (address & 15) as u32;
     }
-    find(address).map_or(0, |s| {
-        // SAFETY: a live buffer.
-        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-        ((s.gpu(address) - base) & 15) as u32
-    })
+    find(address).map_or(0, |s| (s.offset(address) & 15) as u32)
 }
 
 /// Brings a root shader resource view at `address` in `shadow` up to date
@@ -2086,6 +2086,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            noted_pipelines,
             host_roots,
             sent: _,
             host_heaps,
@@ -2146,6 +2147,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        noted_pipelines.0 = 0;
+        noted_pipelines.1.reuse();
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
@@ -3035,10 +3038,17 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
-            // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            let lid = list.id();
+            if self.noted_pipelines.0 != lid {
+                self.noted_pipelines.0 = lid;
+                self.noted_pipelines.1.clear();
+            }
+            if self.noted_pipelines.1.insert(self.host_pipeline) {
+                list.used_pipeline(&p.name);
+                // The title may release the pipeline before it submits the list.
+                list.keep(&p.pso);
+                list.keep(&p.root);
+            }
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -3305,15 +3315,6 @@ impl State {
     /// copy back cover all that is left of the title's buffer.
     fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
-        let find = |a: u64| {
-            let s = crate::shadow::find(a, 1)?;
-            let flags = s.host_shape().1;
-            if flags.0 & UNORDERED == 0 {
-                once!("root UAV: of a buffer whose host copy shaders cannot write");
-                return None;
-            }
-            Some(s)
-        };
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a);
             #[cfg(feature = "diagnostics")]
@@ -3335,7 +3336,15 @@ impl State {
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
-                let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
+                let shadow = address.and_then(|a| {
+                    let s = self.memo.find(a, 1, Asker::RootSrv)?;
+                    let flags = s.host_shape().1;
+                    if flags.0 & UNORDERED == 0 {
+                        once!("root UAV: of a buffer whose host copy shaders cannot write");
+                        return None;
+                    }
+                    Some((a, s))
+                });
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
@@ -3343,9 +3352,7 @@ impl State {
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
                 self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
+                    let offset = s.offset(*a);
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
                     // (`larp_shader::emit::USER_VIEW_BIAS`).
@@ -3421,9 +3428,7 @@ impl State {
                 return None;
             };
             refresh_root_srv(list, &s, address, size, s.left(address));
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-            (s.gpu(address), s.gpu(address) - base)
+            (s.gpu(address), s.offset(address))
         };
         match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
@@ -4141,10 +4146,8 @@ impl State {
         // A host copy at a title address: its buffer and the address's
         // offset there.
         let copy_at = |s: &crate::shadow::Shadow, address: u64| -> (ID3D12Resource, u64, String, u64) {
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let what = format!("copy {} {}", s.id(), s.placement());
-            (s.buffer.clone(), s.gpu(address) - base, what, s.left(address))
+            (s.buffer.clone(), s.offset(address), what, s.left(address))
         };
         // A buffer view's host bytes: the copy the slot's making finds.
         let buffer_view = |view: &View| -> Option<(u64, u64, Host)> {
@@ -4794,32 +4797,30 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
-                    #[cfg(feature = "diagnostics")]
-                    self.draw_bytes(list, None);
-                    #[cfg(feature = "diagnostics")]
-                    let cells = self.cells_before(list);
-                    #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    #[cfg(feature = "diagnostics")]
-                    crate::passrec::after(list, recorded);
-                    #[cfg(feature = "diagnostics")]
-                    self.cells_after(list, cells);
-                    #[cfg(feature = "diagnostics")]
-                    self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    true
-                }
-                Err(_) => false,
-            };
+        let ran = if self.prepare_for(list, false, true) {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("mesh"));
+            #[cfg(feature = "diagnostics")]
+            self.draw_bytes(list, None);
+            #[cfg(feature = "diagnostics")]
+            let cells = self.cells_before(list);
+            #[cfg(feature = "diagnostics")]
+            let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            // SAFETY: an open list with everything set.
+            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            #[cfg(feature = "diagnostics")]
+            crate::passrec::after(list, recorded);
+            #[cfg(feature = "diagnostics")]
+            self.cells_after(list, cells);
+            #[cfg(feature = "diagnostics")]
+            self.note_views(list, false, None);
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        };
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -7229,10 +7230,8 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
-    {
+    if crate::host::host().is_some_and(|h| h.depth_bounds()) {
         // SAFETY: an open list on a device that supports depth bounds.
-        unsafe { l1.OMSetDepthBounds(min, max) };
+        unsafe { list.list7.OMSetDepthBounds(min, max) };
     }
 }

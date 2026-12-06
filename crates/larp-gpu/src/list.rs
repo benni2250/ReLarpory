@@ -1037,20 +1037,48 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let needs_buf_uav = barriers.iter().any(|b| {
+            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+        });
+        let mut stack = [UAV_BARRIER; 16];
+        let mut stack_len = 0usize;
+        let mut heap: Vec<Barrier> = Vec::new();
+        for b in barriers {
+            if let Some(hb) = host_barrier(list, b) {
+                if heap.is_empty() && stack_len < stack.len() {
+                    stack[stack_len] = hb;
+                    stack_len += 1;
+                } else {
+                    if heap.is_empty() {
+                        heap.reserve(barriers.len() + 1);
+                        heap.extend_from_slice(&stack[..stack_len]);
+                    }
+                    heap.push(hb);
+                }
+            }
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
+        if needs_buf_uav {
+            if heap.is_empty() && stack_len < stack.len() {
+                stack[stack_len] = UAV_BARRIER;
+                stack_len += 1;
+            } else {
+                if heap.is_empty() {
+                    heap.reserve(stack_len + 1);
+                    heap.extend_from_slice(&stack[..stack_len]);
+                }
+                heap.push(UAV_BARRIER);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
-        if !host.is_empty() {
+        let host_slice: &[Barrier] = if heap.is_empty() {
+            &stack[..stack_len]
+        } else {
+            &heap
+        };
+        if !host_slice.is_empty() {
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -1059,8 +1087,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // released through this slice.
             let host = unsafe {
                 std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
+                    host_slice.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                    host_slice.len(),
                 )
             };
             // SAFETY: an open list and live resources.
@@ -1663,7 +1691,7 @@ extern "system" fn resolve(
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            } else {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
@@ -1671,7 +1699,7 @@ extern "system" fn resolve(
                     right: a.Width.min(b.Width) as i32,
                     bottom: a.Height.min(b.Height) as i32,
                 };
-                list1.ResolveSubresourceRegion(
+                list.list7.ResolveSubresourceRegion(
                     to,
                     dst_sub,
                     0,
