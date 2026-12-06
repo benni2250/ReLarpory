@@ -1013,6 +1013,9 @@ fn progress() {
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
+                    if std::env::var_os("LARP_PRELOAD").is_some_and(|v| !v.is_empty() && v != "0") {
+                        preload_done(made);
+                    }
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);

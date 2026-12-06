@@ -6799,7 +6799,7 @@ impl Host {
         } else {
             None
         };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _, _)| q.len());
         if total > 0 {
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             let mut total_bytes: u64 = 0;
@@ -6825,7 +6825,7 @@ impl Host {
                     len: send.len,
                 });
             }
-            if let Some((ref queued, ref buffer)) = heap {
+            if let Some((ref queued, ref buffer, _)) = heap {
                 for q in queued {
                     total_bytes = total_bytes.saturating_add(q.len);
                     copies.push(CopyRef {
@@ -6871,7 +6871,11 @@ impl Host {
                 }
                 retired_shadows.push(send.copy);
             }
-            if let Some((queued, _buffer)) = heap {
+            if let Some((queued, _buffer, own_buffers)) = heap {
+                for (buf, len) in own_buffers {
+                    retired_bytes = retired_bytes.saturating_add(len);
+                    retired_up.push(buf);
+                }
                 for q in queued {
                     if q.arena.is_none() {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
@@ -7109,8 +7113,7 @@ impl Host {
         // not yet waited on (no-op when copy_sent <= copy_waited[GRAPHICS]).
         self.behind_copies(crate::queues::GRAPHICS);
         let opt = crate::perf_flags::opt_copy_batch();
-        let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
-        let mut runs = copy_runs(&places);
+        let mut runs = copy_runs(copies);
         if runs.is_empty() {
             return;
         }
