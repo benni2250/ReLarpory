@@ -450,6 +450,100 @@ impl Module {
         self.int_const(ty, signed(bits, x & mask(bits)))
     }
 
+    /// Sound unsigned upper bound for a 32-bit integer value `v` (wrapping-safe;
+    /// returns `u32::MAX` for unknown or non-`i32` values). Used to eliminate
+    /// provably redundant `UMin` clamps, redundant `And` masks, and constant
+    /// unsigned comparisons.
+    fn known_umax(&self, v: V, depth: u32) -> u32 {
+        if let Some((bits, k)) = self.int_k(v) {
+            return if bits <= 32 { k as u32 } else { u32::MAX };
+        }
+        if depth == 0 {
+            return u32::MAX;
+        }
+        let V::Inst(i) = v else {
+            return u32::MAX;
+        };
+        let inst = &self.insts[i as usize];
+        if self.int_bits(inst.ty) != Some(32) {
+            return u32::MAX;
+        }
+        let next = depth - 1;
+        match &inst.op {
+            Op::Bin(Bin::And, a, b) => self.known_umax(*a, next).min(self.known_umax(*b, next)),
+            Op::Bin(Bin::LShr, a, b) => match self.int_k(*b) {
+                Some((_, s)) if s < 32 => self.known_umax(*a, next) >> (s as u32),
+                _ => u32::MAX,
+            },
+            Op::Bin(Bin::Shl, a, b) => match self.int_k(*b) {
+                Some((_, s)) if s < 32 => {
+                    let shifted = u64::from(self.known_umax(*a, next)) << (s as u32);
+                    if shifted <= u64::from(u32::MAX) {
+                        shifted as u32
+                    } else {
+                        u32::MAX
+                    }
+                }
+                _ => u32::MAX,
+            },
+            Op::Bin(Bin::Add, a, b) => {
+                let sum = u64::from(self.known_umax(*a, next)) + u64::from(self.known_umax(*b, next));
+                if sum <= u64::from(u32::MAX) {
+                    sum as u32
+                } else {
+                    u32::MAX
+                }
+            }
+            Op::Bin(Bin::Or, a, b) => {
+                let u = self.known_umax(*a, next) | self.known_umax(*b, next);
+                if u == 0 { 0 } else { u32::MAX >> u.leading_zeros() }
+            }
+            Op::Bin(Bin::UDiv, a, b) => match self.int_k(*b) {
+                Some((_, d)) if d > 0 && d <= u64::from(u32::MAX) => {
+                    self.known_umax(*a, next) / (d as u32)
+                }
+                _ => u32::MAX,
+            },
+            Op::Bin(Bin::URem, _, b) => match self.int_k(*b) {
+                Some((_, d)) if d > 0 && d <= u64::from(u32::MAX) => (d as u32) - 1,
+                _ => u32::MAX,
+            },
+            Op::Select(_, t, f) => self.known_umax(*t, next).max(self.known_umax(*f, next)),
+            Op::Cast(Cast::ZExt, x) => match self.int_bits(self.type_of(*x)) {
+                Some(b) if b > 0 && b < 32 => ((1u64 << b) - 1) as u32,
+                _ => u32::MAX,
+            },
+            Op::Call(f, args) => match self.funcs[*f as usize].name.as_str() {
+                "dx.op.binary.i32" if args.len() == 3 => match self.int_k(args[0]).map(|k| k.1) {
+                    Some(40) => self.known_umax(args[1], next).min(self.known_umax(args[2], next)),
+                    Some(39) => self.known_umax(args[1], next).max(self.known_umax(args[2], next)),
+                    _ => u32::MAX,
+                },
+                "dx.op.tertiary.i32" if args.len() == 4 => {
+                    if self.int_k(args[0]).map(|k| k.1) == Some(52)
+                        && let Some((_, w)) = self.int_k(args[1])
+                    {
+                        let w = (w & 31) as u32;
+                        if w == 0 { 0 } else { (1u32 << w) - 1 }
+                    } else {
+                        u32::MAX
+                    }
+                }
+                "dx.op.waveGetLaneIndex" => 63,
+                "dx.op.flattenedThreadIdInGroup.i32" => 1023,
+                "dx.op.unaryBits.i32" if args.len() == 2 => {
+                    if self.int_k(args[0]).map(|k| k.1) == Some(31) {
+                        32
+                    } else {
+                        u32::MAX
+                    }
+                }
+                _ => u32::MAX,
+            },
+            _ => u32::MAX,
+        }
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -498,6 +592,17 @@ impl Module {
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
+                    (Bin::Sub | Bin::Xor, _, _) if a == b => Some(self.k(ty, bits, 0)),
+                    (Bin::And, _, Some(m)) if bits == 32 => {
+                        let u = self.known_umax(a, 8);
+                        let bm = if u == 0 { 0 } else { u32::MAX >> u.leading_zeros() };
+                        if bm & !(m as u32) == 0 { Some(a) } else { None }
+                    }
+                    (Bin::And, Some(m), _) if bits == 32 => {
+                        let u = self.known_umax(b, 8);
+                        let bm = if u == 0 { 0 } else { u32::MAX >> u.leading_zeros() };
+                        if bm & !(m as u32) == 0 { Some(b) } else { None }
+                    }
                     _ => None,
                 }
             }
@@ -557,15 +662,59 @@ impl Module {
                 {
                     return Some(x);
                 }
+                // `Cmp(NE, Select(c, 1, 0), 0) -> c` and `Cmp(EQ, Select(c, 0, 1), 0) -> c`
+                // (eliminates `v_cndmask_b32` bool -> i32 -> bool round-trips).
+                if matches!(p, pred::NE | pred::EQ)
+                    && self.int_k(b).is_some_and(|k| k.1 == 0)
+                    && let V::Inst(z) = a
+                    && let Op::Select(cond, st, sf) = self.insts[z as usize].op
+                    && self.type_of(cond) == ty
+                {
+                    let kt = self.int_k(st).map(|k| k.1);
+                    let kf = self.int_k(sf).map(|k| k.1);
+                    if p == pred::NE && kt.is_some_and(|v| v != 0) && kf == Some(0) {
+                        return Some(cond);
+                    }
+                    if p == pred::EQ && kt == Some(0) && kf.is_some_and(|v| v != 0) {
+                        return Some(cond);
+                    }
+                }
+                // Unsigned range comparisons provably decided by `known_umax`.
+                if let Some((32, k)) = self.int_k(b) {
+                    let u = self.known_umax(a, 8);
+                    let k = k as u32;
+                    match p {
+                        pred::IULT if u < k => return Some(self.bool(true)),
+                        pred::IULE if u <= k => return Some(self.bool(true)),
+                        pred::IUGT if u <= k => return Some(self.bool(false)),
+                        pred::IUGE if u < k => return Some(self.bool(false)),
+                        _ => {}
+                    }
+                }
                 None
             }
-            Op::Select(c, mut t, mut f) => {
+            Op::Select(mut c, mut t, mut f) => {
                 if let Some((_, c)) = self.int_k(c) {
                     return Some(if c != 0 { t } else { f });
                 }
+                // `Select(Xor(cond, true), t, f) -> Select(cond, f, t)`:
+                // eliminates an explicit `xor i1` inversion before the select.
+                let mut inner = false;
+                if let V::Inst(x) = c
+                    && let Op::Bin(Bin::Xor, a, b) = self.insts[x as usize].op
+                {
+                    if self.int_k(b) == Some((1, 1)) {
+                        c = a;
+                        std::mem::swap(&mut t, &mut f);
+                        inner = true;
+                    } else if self.int_k(a) == Some((1, 1)) {
+                        c = b;
+                        std::mem::swap(&mut t, &mut f);
+                        inner = true;
+                    }
+                }
                 // Under the same condition an inner select is one of its
                 // operands (two guarded writes of one register in a row).
-                let mut inner = false;
                 while let V::Inst(x) = t
                     && let Op::Select(c2, t2, _) = self.insts[x as usize].op
                     && c2 == c
@@ -651,18 +800,106 @@ impl Module {
                         }
                         None
                     }
+                    Cast::FpTrunc => {
+                        // IEEE 754 `half -> float -> half` is bit-exact.
+                        if let Some((Cast::FpExt, z)) = through
+                            && self.type_of(z) == ty
+                        {
+                            return Some(z);
+                        }
+                        None
+                    }
                     _ => None,
                 }
             }
             Op::Call(f, ref args) => {
-                // `WaveReadLaneFirst(WaveReadLaneFirst(x))` is redundant: the inner result is
-                // already uniform across all active lanes of every dominated block.
-                if self.funcs[f as usize].name.starts_with("dx.op.waveReadLaneFirst.")
-                    && let Some(&V::Inst(inner)) = args.get(1)
-                    && let Op::Call(f2, _) = self.insts[inner as usize].op
-                    && self.funcs[f2 as usize].name.starts_with("dx.op.waveReadLaneFirst.")
-                {
-                    return Some(V::Inst(inner));
+                let name = self.funcs[f as usize].name.as_str();
+                if name.starts_with("dx.op.waveReadLaneFirst.") {
+                    // A constant is already uniform across every lane.
+                    if let Some(&v @ V::Const(_)) = args.get(1) {
+                        return Some(v);
+                    }
+                    // `WaveReadLaneFirst(WaveReadLaneFirst(x))` is redundant: the inner result is
+                    // already uniform across all active lanes of every dominated block.
+                    if let Some(&V::Inst(inner)) = args.get(1)
+                        && let Op::Call(f2, _) = self.insts[inner as usize].op
+                        && self.funcs[f2 as usize].name.starts_with("dx.op.waveReadLaneFirst.")
+                    {
+                        return Some(V::Inst(inner));
+                    }
+                } else if name == "dx.op.binary.i32" && args.len() == 3 {
+                    let op = self.int_k(args[0]).map(|k| k.1);
+                    let (a, b) = (args[1], args[2]);
+                    if matches!(op, Some(37..=40)) {
+                        if a == b {
+                            return Some(a);
+                        }
+                        if let (Some((_, ka)), Some((_, kb))) = (self.int_k(a), self.int_k(b)) {
+                            let (ua, ub) = (ka as u32, kb as u32);
+                            let res = match op {
+                                Some(37) => (ua as i32).max(ub as i32) as u32,
+                                Some(38) => (ua as i32).min(ub as i32) as u32,
+                                Some(39) => ua.max(ub),
+                                _ => ua.min(ub),
+                            };
+                            return Some(self.k(ty, 32, u64::from(res)));
+                        }
+                        // Sound unsigned range elimination of redundant UMin/UMax clamps
+                        // (e.g. `UMin(offset, 0x7FFFFFC0)` when offset is provably <= limit).
+                        if op == Some(40) {
+                            if let Some((_, kb)) = self.int_k(b)
+                                && self.known_umax(a, 8) <= kb as u32
+                            {
+                                return Some(a);
+                            }
+                            if let Some((_, ka)) = self.int_k(a)
+                                && self.known_umax(b, 8) <= ka as u32
+                            {
+                                return Some(b);
+                            }
+                        } else if op == Some(39) {
+                            if let Some((_, kb)) = self.int_k(b)
+                                && self.known_umax(a, 8) <= kb as u32
+                            {
+                                return Some(b);
+                            }
+                            if let Some((_, ka)) = self.int_k(a)
+                                && self.known_umax(b, 8) <= ka as u32
+                            {
+                                return Some(a);
+                            }
+                        }
+                    }
+                } else if name == "dx.op.tertiary.i32" && args.len() == 4 {
+                    let op = self.int_k(args[0]).map(|k| k.1);
+                    if matches!(op, Some(51 | 52)) {
+                        let w = self.int_k(args[1]).map(|k| (k.1 & 31) as u32);
+                        if w == Some(0) {
+                            return Some(self.k(ty, 32, 0));
+                        }
+                        if let (Some(w), Some((_, off)), Some((_, val))) =
+                            (w, self.int_k(args[2]), self.int_k(args[3]))
+                        {
+                            let off = (off & 31) as u32;
+                            let val = val as u32;
+                            let res = if op == Some(51) {
+                                // DXIL Ibfe
+                                if w + off < 32 {
+                                    (((val << (32 - w - off)) as i32) >> (32 - w)) as u32
+                                } else {
+                                    ((val as i32) >> off) as u32
+                                }
+                            } else {
+                                // DXIL Ubfe
+                                if w + off < 32 {
+                                    (val << (32 - w - off)) >> (32 - w)
+                                } else {
+                                    val >> off
+                                }
+                            };
+                            return Some(self.k(ty, 32, u64::from(res)));
+                        }
+                    }
                 }
                 None
             }
@@ -1595,14 +1832,17 @@ impl Module {
             loop {
                 let mut round_hoisted = false;
                 for &b in &body_blocks {
-                    // An instruction in `header` executes unconditionally on iteration 0 whenever
-                    // `preheader` unconditionally branches to `header`. Only in that case is it
-                    // non-speculative to hoist memory reads or `CreateHandleFromHeap` (which loads
-                    // from a GPU descriptor heap and would page-fault on an unguarded invalid index).
-                    let non_speculative = preheader_uncond && b == header;
+                    let mut seen_discard = false;
                     let body = std::mem::take(&mut self.blocks[b].body);
                     let mut kept = Vec::with_capacity(body.len());
                     for i in body {
+                        // Never speculatively hoist memory/heap reads past a pixel `discard`.
+                        if let Op::Call(f, _) = &self.insts[i as usize].op
+                            && self.funcs[*f as usize].name == "dx.op.discard"
+                        {
+                            seen_discard = true;
+                        }
+                        let non_speculative = preheader_uncond && b == header && !seen_discard;
                         let mut inv = true;
                         for_each_operand(&self.insts[i as usize].op, |v| {
                             if let V::Inst(op) = v {
@@ -2324,5 +2564,189 @@ impl Module {
                 *f = new[*f as usize];
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sink_func(m: &mut Module, name: &str, arg_ty: Ty) -> V {
+        let void = m.void();
+        let fty = m.func_ty(void, vec![arg_ty]);
+        m.function(name, fty, None, false)
+    }
+
+    fn src_i32_func(m: &mut Module) -> V {
+        let i32_ty = m.int(32);
+        let fty = m.func_ty(i32_ty, vec![]);
+        m.function("dx.op.waveGetLaneIndex", fty, Some(Attr::ReadNone), false)
+    }
+
+    #[test]
+    fn known_umax_eliminates_redundant_umin_and_mask_and_cmp() {
+        let mut m = Module::default();
+        let i32_ty = m.int(32);
+        let i1_ty = m.int(1);
+        let b0 = m.new_block();
+
+        let lane_fn = src_i32_func(&mut m);
+        let lane = m.call(b0, lane_fn, vec![]); // known_umax == 63
+
+        let bin_fn = {
+            let fty = m.func_ty(i32_ty, vec![i32_ty, i32_ty, i32_ty]);
+            m.function("dx.op.binary.i32", fty, Some(Attr::ReadNone), false)
+        };
+        let umin_op = m.i32(40);
+        let lim = m.i32(0x7fff_ffc0);
+        let clamped = m.call(b0, bin_fn, vec![umin_op, lane, lim]);
+
+        let mask7 = m.i32(0x7f);
+        let masked = m.bin(b0, Bin::And, clamped, mask7);
+
+        let k64 = m.i32(64);
+        let lt = m.cmp(b0, pred::IULT, masked, k64); // 63 < 64 => always true
+
+        let sink_i = sink_func(&mut m, "dx.op.sink.i32", i32_ty);
+        let sink_b = sink_func(&mut m, "dx.op.sink.i1", i1_ty);
+        m.call(b0, sink_i, vec![masked]);
+        m.call(b0, sink_b, vec![lt]);
+        m.blocks[b0].term = Some(Term::Ret);
+
+        m.optimise(ALL);
+
+        // Both the UMin clamp and `& 0x7f` must disappear; `lt` must fold to `true`.
+        let body = &m.blocks[b0].body;
+        assert_eq!(body.len(), 3, "expected only lane + 2 sinks, got {body:?}");
+        let Op::Call(_, ref args_i) = m.insts[body[1] as usize].op else {
+            panic!("expected sink_i");
+        };
+        assert_eq!(args_i[0], lane);
+        let Op::Call(_, ref args_b) = m.insts[body[2] as usize].op else {
+            panic!("expected sink_b");
+        };
+        assert_eq!(m.int_k(args_b[0]), Some((1, 1)));
+    }
+
+    #[test]
+    fn folds_self_sub_xor_select_not_bool_roundtrip_and_bfe() {
+        let mut m = Module::default();
+        let i32_ty = m.int(32);
+        let i1_ty = m.int(1);
+        let f16_ty = m.half();
+        let f32_ty = m.float();
+        let b0 = m.new_block();
+
+        let lane_fn = src_i32_func(&mut m);
+        let x = m.call(b0, lane_fn, vec![]);
+        let zero_sub = m.bin(b0, Bin::Sub, x, x);
+        let zero_xor = m.bin(b0, Bin::Xor, x, x);
+        let sum_zero = m.bin(b0, Bin::Add, zero_sub, zero_xor);
+
+        let k5 = m.i32(5);
+        let cond = m.cmp(b0, pred::EQ, x, k5);
+        let t = m.bool(true);
+        let not_c = m.bin(b0, Bin::Xor, cond, t);
+        let k1 = m.i32(1);
+        let k0 = m.i32(0);
+        // Select(!cond, 0, 1) == Select(cond, 1, 0), then `!= 0` folds directly to `cond`.
+        let sel = m.select(b0, not_c, k0, k1);
+        let rt = m.cmp(b0, pred::NE, sel, k0);
+
+        // Constant Ubfe(width=8, off=4, val=0xABCD) == 0xBC.
+        let tert_fn = {
+            let fty = m.func_ty(i32_ty, vec![i32_ty, i32_ty, i32_ty, i32_ty]);
+            m.function("dx.op.tertiary.i32", fty, Some(Attr::ReadNone), false)
+        };
+        let (op52, kw, koff, kval) = (m.i32(52), m.i32(8), m.i32(4), m.i32(0xABCD));
+        let ubfe = m.call(b0, tert_fn, vec![op52, kw, koff, kval]);
+
+        // WaveReadLaneFirst(const) -> const.
+        let wrlf_fn = {
+            let fty = m.func_ty(i32_ty, vec![i32_ty, i32_ty]);
+            m.function("dx.op.waveReadLaneFirst.i32", fty, Some(Attr::ReadOnly), false)
+        };
+        let (op118, k42) = (m.i32(118), m.i32(42));
+        let wrlf = m.call(b0, wrlf_fn, vec![op118, k42]);
+
+        // FpTrunc(FpExt(half)) -> half.
+        let i16_ty = m.int(16);
+        let h_bits = m.int_const(i16_ty, 0x3C00);
+        let h_in = m.cast(b0, Cast::Bitcast, h_bits, f16_ty);
+        let ext = m.cast(b0, Cast::FpExt, h_in, f32_ty);
+        let trunc = m.cast(b0, Cast::FpTrunc, ext, f16_ty);
+
+        let sink_i = sink_func(&mut m, "dx.op.sink.i32", i32_ty);
+        let sink_b = sink_func(&mut m, "dx.op.sink.i1", i1_ty);
+        let sink_h = sink_func(&mut m, "dx.op.sink.f16", f16_ty);
+        m.call(b0, sink_i, vec![sum_zero]);
+        m.call(b0, sink_b, vec![rt]);
+        m.call(b0, sink_i, vec![ubfe]);
+        m.call(b0, sink_i, vec![wrlf]);
+        m.call(b0, sink_h, vec![trunc]);
+        m.blocks[b0].term = Some(Term::Ret);
+
+        m.optimise(ALL);
+
+        let body = &m.blocks[b0].body;
+        let sink_args: Vec<V> = body
+            .iter()
+            .filter_map(|&id| match &m.insts[id as usize].op {
+                Op::Call(f, args) if m.funcs[*f as usize].name.starts_with("dx.op.sink.") => {
+                    Some(args[0])
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sink_args.len(), 5);
+        assert_eq!(m.int_k(sink_args[0]), Some((32, 0)));
+        assert_eq!(sink_args[1], cond);
+        assert_eq!(m.int_k(sink_args[2]), Some((32, 0xBC)));
+        assert_eq!(m.int_k(sink_args[3]), Some((32, 42)));
+        assert!(matches!(sink_args[4], V::Const(_)));
+    }
+
+    #[test]
+    fn hoist_loops_does_not_speculate_heap_read_past_discard() {
+        let mut m = Module::default();
+        let i32_ty = m.int(32);
+        let i1_ty = m.int(1);
+        let void = m.void();
+        let pre = m.new_block();
+        let hdr = m.new_block();
+        let exit = m.new_block();
+
+        let lane_fn = src_i32_func(&mut m);
+        let cond_v = m.call(pre, lane_fn, vec![]);
+        let k0 = m.i32(0);
+        let cond = m.cmp(pre, pred::EQ, cond_v, k0);
+        m.blocks[pre].term = Some(Term::Br(hdr));
+
+        let discard_fn = {
+            let fty = m.func_ty(void, vec![i32_ty, i1_ty]);
+            m.function("dx.op.discard", fty, None, false)
+        };
+        let heap_fn = {
+            let fty = m.func_ty(i32_ty, vec![i32_ty, i32_ty, i1_ty, i1_ty]);
+            m.function("dx.op.createHandleFromHeap", fty, Some(Attr::ReadNone), false)
+        };
+        let sink_i = sink_func(&mut m, "dx.op.sink.i32", i32_ty);
+
+        let op82 = m.i32(82);
+        m.call(hdr, discard_fn, vec![op82, cond]);
+        let op218 = m.i32(218);
+        let f_bool = m.bool(false);
+        let h = m.call(hdr, heap_fn, vec![op218, cond_v, f_bool, f_bool]);
+        m.call(hdr, sink_i, vec![h]);
+        m.blocks[hdr].term = Some(Term::CondBr(cond, hdr, exit));
+        m.blocks[exit].term = Some(Term::Ret);
+
+        m.optimise(ALL);
+
+        // `createHandleFromHeap` comes after `dx.op.discard` in the loop header and must NOT be hoisted into `pre`.
+        let hoisted = m.blocks[pre].body.iter().any(|&id| {
+            matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap")
+        });
+        assert!(!hoisted, "createHandleFromHeap must not be hoisted past dx.op.discard");
     }
 }

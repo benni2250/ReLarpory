@@ -123,6 +123,7 @@ pub use sampler::StaticSampler;
 pub use lower::{
     bvh_fences_enabled, heap_first_lane, heap_nonuniform_programs, host_amd, host_native_fp16,
     host_uses_wave32, set_host_amd, set_host_max_wave, set_host_native_fp16, set_host_rdna2,
+    wave32_relax,
 };
 pub use rect::rect_list_gs;
 pub use shader::{

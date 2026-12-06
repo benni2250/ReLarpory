@@ -350,9 +350,6 @@ struct Lower<'a> {
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
-    /// Per IR block: whether any UAV store or atomic can reach the block entry
-    /// along a CFG path (including loop back-edges), for smart `s_barrier` fencing.
-    uav_in: Vec<bool>,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -2253,6 +2250,23 @@ pub(super) fn in_lane_pairs() -> bool {
     LANE_PAIRS.get()
 }
 
+/// Whether AMD RDNA 3+ hosts (`host_amd() && !HOST_RDNA2 && !host_uses_wave32()`)
+/// relax zero-overhead intra-half console wave64 compute shaders to native
+/// `WaveSize(32)` (2x VGPR occupancy + dual-issue VALU) while keeping cross-half
+/// and >32-thread LDS shaders on native hardware `WaveSize(64)`.
+/// Default ON on AMD RDNA 3+; override with `LARP_WAVE32_RELAX=0|1`.
+pub fn wave32_relax() -> bool {
+    match std::env::var("LARP_WAVE32_RELAX").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => {
+            HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+                && !HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+                && !host_uses_wave32()
+        }
+    }
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -2728,27 +2742,6 @@ impl<'a> Lower<'a> {
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(is_uav_write);
-        let mut uav_in = vec![false; p.blocks.len()];
-        if writes_uavs {
-            let mut uav_out: Vec<bool> = p
-                .blocks
-                .iter()
-                .map(|blk| blk.insts.iter().any(is_uav_write))
-                .collect();
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for (b, blk) in p.blocks.iter().enumerate() {
-                    if !uav_in[b] && blk.preds.iter().any(|&pred| uav_out[pred]) {
-                        uav_in[b] = true;
-                        if !uav_out[b] {
-                            uav_out[b] = true;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -2802,6 +2795,21 @@ impl<'a> Lower<'a> {
             // `v_readlane`, `v_writelane`, `ds_permute`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
+            if wave == 64 && !host_uses_wave32() && wave32_relax() && (console_lanes || one_wave && s.lds_dwords > 0) {
+                let crosses = insts().any(|i| {
+                    let n = i.name();
+                    n.starts_with("v_mbcnt")
+                        || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+                        || n.starts_with("ds_permute")
+                        || reads_mask_as_data(x.st, i)
+                }) || lane_constant_masks(x.st)
+                    || !x.st.wide.is_empty()
+                    || !x.st.scc_some.is_empty()
+                    || (0..p.blocks.len()).any(|b| !super::wave::sections(p, b).is_empty());
+                if !crosses && (s.lds_dwords == 0 || group <= 32) {
+                    wave = 32;
+                }
+            }
             if wave == 64 && host_uses_wave32() && (console_lanes || one_wave && s.lds_dwords > 0) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
@@ -3111,7 +3119,6 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
-            uav_in,
             src0: None,
             console_lanes,
             split_lds,
@@ -7752,11 +7759,9 @@ impl<'a> Lower<'a> {
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
-                let needs_uav = if super::smart_barrier() {
-                    self.uav_in[b] || self.x.p.blocks[b].insts[..i].iter().any(is_uav_write)
-                } else {
-                    self.writes_uavs
-                };
+                // Preserve full UAV fence whenever the shader writes UAVs so
+                // Write-After-Read (WAR) ordering across `s_barrier` is never broken.
+                let needs_uav = self.writes_uavs;
                 let mode = if needs_uav { 1 | 2 | 8 } else { 1 | 8 };
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
@@ -10551,7 +10556,8 @@ impl<'a> Lower<'a> {
                 int(self, a)?;
                 if !self.free_on
                     && guard.is_none()
-                    && Self::sdwa_dst(inst).is_none()
+                    && v.dpp.is_none()
+                    && v.sdwa.is_none()
                     && let Some(Operand::Vector { reg, .. }) = v.dst
                     && let Some(new) = inst.write(Reg::V(reg))
                 {
@@ -11836,7 +11842,11 @@ impl<'a> Lower<'a> {
                     let Some(Operand::Vector { reg, .. }) = v.dst else {
                         return Err("an accumulator");
                     };
-                    let high = v.opsel >> 3 & 1 != 0;
+                    let high = match v.sdwa.map(|s| s.dst_sel) {
+                        Some(5) => true,
+                        Some(4 | 6) => false,
+                        _ => v.opsel >> 3 & 1 != 0,
+                    };
                     self.half_of_operand(inst, &Operand::Vector { reg, dwords: 1 }, high)?
                 } else {
                     self.half_src_f16(inst, 2)?
@@ -12411,8 +12421,15 @@ impl<'a> Lower<'a> {
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let w = m31(self, w);
-                self.bfe(a, off, w, name == "v_bfe_i32")
+                if host_amd() {
+                    // DXIL `Ibfe` (51) / `Ubfe` (52) mask both `w` and `off` by 0x1F
+                    // and match GCN `v_bfe_i32` / `v_bfe_u32` bit-for-bit in 1 HW op.
+                    let op = if name == "v_bfe_i32" { 51 } else { 52 };
+                    self.s.op(c, "tertiary.i32", Attr::ReadNone, self.s.t.i32, op, &[w, off, a])
+                } else {
+                    let w = m31(self, w);
+                    self.bfe(a, off, w, name == "v_bfe_i32")
+                }
             }
             "v_bfi_b32" => {
                 let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);

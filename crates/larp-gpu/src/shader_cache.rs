@@ -84,6 +84,7 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::native_fp16()),
             u8::from(larp_shader::emit::f16_nearest()),
             u8::from(larp_shader::emit::smart_barrier()),
+            u8::from(larp_shader::emit::wave32_relax()),
         ]);
         // And the programs whose heap indices are marked non-uniform: their default list
         // depends on the host (RDNA 2), not only on LARP_HEAP_NONUNIFORM.
