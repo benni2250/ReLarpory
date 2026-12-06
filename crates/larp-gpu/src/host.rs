@@ -3827,6 +3827,11 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
+    /// Shader-write declarations already recorded since the last refresh/copy/run
+    /// affecting that host copy: deduplicates repeated `Step::GpuWrite` declarations
+    /// on the same list (invalidated per-shadow on `defer_refresh`/`defer_exact` and
+    /// cleared on `defer_copy`/`defer`).
+    gpu_written: FastSet<(usize, usize, usize)>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -3901,6 +3906,7 @@ impl Deferred {
             copies_held,
             held,
             refreshed,
+            gpu_written,
             textures,
             writes,
             backs,
@@ -3928,6 +3934,7 @@ impl Deferred {
         copies_held.reuse();
         held.reuse();
         refreshed.reuse();
+        gpu_written.reuse();
         textures.reuse();
         writes.reuse();
         backs.reuse();
@@ -10174,6 +10181,7 @@ impl Host {
         // close that would send them up has not come or comes later. Its
         // bytes as they are now go up ahead of this submission, as the
         // console's GPU reads them when the list runs.
+        let mut seen_objects: FastSet<usize> = FastSet::default();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -10181,6 +10189,9 @@ impl Host {
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
+                if !seen_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
+                    continue;
+                }
                 crate::bufobj::lock_event(object);
                 if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
@@ -10261,29 +10272,25 @@ impl Host {
             };
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
-            let backs: Vec<(usize, usize)> = runs
-                .iter()
-                .flat_map(|l| {
-                    l.deferred()
-                        .backs
-                        .iter()
-                        .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
-                        .map(|&(_, at, [row, rows, pitch])| {
-                            let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                            (at, at.saturating_add(span))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
+            let mut backs: Vec<(usize, usize)> = Vec::new();
+            for l in runs.iter() {
+                let d = l.deferred();
+                for &(_, at, [row, rows, pitch]) in &d.backs {
+                    if row > 0 && rows > 0 {
+                        let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                        backs.push((at, at.saturating_add(span)));
+                    }
+                }
+            }
             // Each write counts from the signal behind its list's group.
-            let writes = runs
-                .iter()
-                .zip(&groups_of)
-                .flat_map(|(l, &group)| {
-                    let mark = marks.get(group).copied().unwrap_or(fence);
-                    l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
-                })
-                .collect();
+            let mut writes = Vec::new();
+            for (l, &group) in runs.iter().zip(&groups_of) {
+                let mark = marks.get(group).copied().unwrap_or(fence);
+                let d = l.deferred();
+                for &(at, what, bytes) in &d.writes {
+                    writes.push((at, what, bytes, mark));
+                }
+            }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -11416,6 +11423,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
         deferred.refreshed.clear();
+        deferred.gpu_written.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -11588,8 +11596,12 @@ impl HostList {
         ask: Ask,
     ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        let shadow_ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        let key = (shadow_ptr, address, len);
         if deferred.refreshed.insert(key) {
+            if !deferred.gpu_written.is_empty() {
+                deferred.gpu_written.retain(|&(s, _, _)| s != shadow_ptr);
+            }
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len, ask));
@@ -11609,8 +11621,12 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         // Apart from a plain refresh of the same range.
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
+        let shadow_ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        let key = (shadow_ptr, address, len | 1 << 63);
         if deferred.refreshed.insert(key) {
+            if !deferred.gpu_written.is_empty() {
+                deferred.gpu_written.retain(|&(s, _, _)| s != shadow_ptr);
+            }
             deferred.copies.push(Step::Exact(shadow.clone(), address, len, ask));
         }
     }
@@ -11623,9 +11639,13 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        self.deferred()
-            .copies
-            .push(Step::GpuWrite(shadow.clone(), address, len));
+        let mut deferred = self.deferred();
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if deferred.gpu_written.insert(key) {
+            deferred
+                .copies
+                .push(Step::GpuWrite(shadow.clone(), address, len));
+        }
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -12133,6 +12153,7 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.refreshed.clear();
+        deferred.gpu_written.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -12182,6 +12203,7 @@ impl HostList {
         crate::passrec::submitted(self);
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let has_planned = PLANNED.with(|p| !p.borrow().is_empty());
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -12215,10 +12237,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, behind the flights ([`copy_late`]).
-                    if let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
-                        _ => None,
-                    }) {
+                    if has_planned
+                        && let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
+                            _ => None,
+                        })
+                    {
                         self.copy_on_card(&source, &dest, dst, src, len, batch);
                         CARD_ORDER[0].fetch_add(1, Ordering::Relaxed);
                         CARD_ORDER[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -12252,10 +12276,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, in the list's prelude ([`fill_late`]).
-                    if let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
-                        _ => None,
-                    }) {
+                    if has_planned
+                        && let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
+                            _ => None,
+                        })
+                    {
                         // The title's bytes there first (the refresh leaves
                         // what the shaders are writing alone); they go up
                         // ahead of the lists.
@@ -12288,38 +12314,40 @@ impl HostList {
                     // bytes closed to this copy's refreshes first (the
                     // refresh leaves them as they are), until this flight
                     // lands.
-                    PLANNED.with(|p| {
-                        if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
-                            for (source, a, b) in pieces {
-                                if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
-                                    {
-                                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
-                                        shadow.closing(*a, b - a);
+                    if has_planned {
+                        PLANNED.with(|p| {
+                            if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
+                                for (source, a, b) in pieces {
+                                    if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
+                                        {
+                                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                                            shadow.closing(*a, b - a);
+                                        }
+                                        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
+                                            shadow.clone(),
+                                            *a,
+                                            b - a,
+                                            source.clone(),
+                                        ));
+                                        CARD_COPIES.with(|c| {
+                                            c.borrow_mut().push(CardCopy {
+                                                src: source.clone(),
+                                                from,
+                                                dst: shadow.clone(),
+                                                to,
+                                                len: (b - a) as u64,
+                                            })
+                                        });
+                                        CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
                                     }
-                                    self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
-                                        shadow.clone(),
-                                        *a,
-                                        b - a,
-                                        source.clone(),
-                                    ));
-                                    CARD_COPIES.with(|c| {
-                                        c.borrow_mut().push(CardCopy {
-                                            src: source.clone(),
-                                            from,
-                                            dst: shadow.clone(),
-                                            to,
-                                            len: (b - a) as u64,
-                                        })
-                                    });
-                                    CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
+                                }
+                                CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
+                                if !shadow.carded() {
+                                    CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                            CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
-                            if !shadow.carded() {
-                                CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    });
+                        });
+                    }
                     batch.add(shadow, *address, *len, *ask);
                     continue;
                 }
