@@ -51,6 +51,10 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_NO_MODS` | `0`, `1` | `0` | Skips loading `.dll`/`.asi` files from `mods\` when `1`. |
 | `LARP_TRAINER` | `0`, `1` | `0` | Maps Z-ROX shared controller-hold page at `0x5A52_4F58_0000`. |
 | `LARP_AMD_GLASS_PREPASS` | `0`, `1` | `0` | Keeps breakable-glass shader `cad3ecfdcdcf2a7d` on AMD GPUs when `1` (skipped by default on AMD to prevent `amdxc64` crash). |
+| `LARP_WAVE32_RELAX` | `0`, `1` | `1` (RDNA 3+) | Allows RDNA 3+ shaders without wave-size-sensitive cross-lane ops to run in Wave32 instead of forcing Wave64 (`0` forces Wave64 everywhere). |
+| `LARP_HEAP_FIRST_LANE` | `0`, `1` | `1` (AMD) | Reads non-constant pixel-shader heap indices via `WaveReadLaneFirst` on AMD GPUs (`0` disables). |
+| `LARP_HEAP_NONUNIFORM` | `default`, `on`, `off`, `<hashes>` | `3e28ebd6128bd351` (RDNA 2) | Marks non-constant heap indices `NonUniformResourceIndex` for listed 16-hex-char compute shader hashes (defaults to `3e28ebd6128bd351` on RDNA 2). |
+| `LARP_INLINE_COPY_KB` | `<KiB>` (e.g. `2048`, `0`) | `2048` | Max per-submission buffer upload batch (KiB) executed inline on the graphics queue to avoid copy-queue semaphore stalls (`0` disables inline copies). |
 | `LARP_LEAVE_OUT` | `<hash1>,<hash2>` | unset | Comma-separated 16-hex-char shader hashes whose pipelines should be skipped. |
 | `LARP_PRELOAD_THREADS` | `low`, `medium`, `high`, `max`, `<1..32>` | `high` (75%) | Worker thread count for background shader/pipeline compilation. |
 | `LARP_PIPELINE_WAIT_MS` | `<ms>` (e.g. `8`) | `0` (off) | Opt-in per-frame wait budget (ms) for non-lasting graphics pipelines to eliminate shader-compilation hitches while driving. |

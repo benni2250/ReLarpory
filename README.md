@@ -12,7 +12,9 @@ manufacturer, developer, or publisher.
 ### What this fork adds on top of `larp-amd`
 - **Native Hor+ ultrawide outputs** (`2560x1080`, `3440x1440`, `3840x1600`, `5120x1440` via `resolution = ...` in `settings.ini` or `LARP_RESOLUTION=...`): display mode slot 1 patch, true Hor+ aspect ratio preservation, single-plane back-buffer pool check, sub-4K UI-root layout scaling (`2160 / height`), and pause-map cursor/reticle alignment (ported from [ReVIctory](https://github.com/ReTerryDavis/ReVIctory), GPL-3.0-or-later).
 - **Small-upscale & native upscaler presets** (`upscaler_mode` in `settings.ini` / **F10** menu): adds `native` (`1.0×`), `high quality` (`0.85×`), `ultra quality` (`0.77×`), and `fine quality` (`0.72×`) alongside `quality`, `balanced`, `performance`, and `ultra performance`.
-- **Stutter-free & Ryzen-friendly launcher templates** (`scripts/package/`): exposes `pipeline_wait_ms` (`LARP_PIPELINE_WAIT_MS`, default `8` ms to prevent mid-gameplay compile hitches), `preload_threads` (`LARP_PRELOAD_THREADS`, e.g. `max`), and `dstorage_workers` (`LARP_DSTORAGE_WORKERS`) in `options.ini` and `bin/launch.ps1`.
+- **RDNA 3 / AMD shader compiler optimizations (`larp-shader`)**: RDNA 3 wave32 relaxation (`LARP_WAVE32_RELAX`, default on for RDNA 3+), hardware `Ubfe`/`Ibfe` bitfield extract and `binary.i32` integer `min`/`max`/`med3` intrinsics, uniform `WaveReadLaneFirst` CSE, non-speculative LICM, struct/aligned `rawBufferLoad` coalescing, common host-table read hoisting, `FMad` fusion, exact range/`i64`/bounded integer folds, and RDNA 2 heap-indexing stability guards (`LARP_HEAP_FIRST_LANE` pixel-only, `LARP_HEAP_NONUNIFORM`).
+- **GPU runtime & stability improvements (`larp-gpu`)**: inline graphics-queue staging for small/medium buffer uploads (`LARP_INLINE_COPY_KB`, default `2048` KiB, `0` = off) eliminating cross-engine copy-queue stalls, ready `Held::Run` submission coalescing, fused single-pass `CARD_COMPARE_AND_FETCH` with parallel LDS tree reduction, RT TLAS lookup hoisting & redundant barrier removal, depth-twin `DISCARD` skip + pass-state hoisting, two-stage 3-frame resource retirement & 3-frame texture linger, rebound stride-buffer lifetime tracking, empty indirect draw/mesh safety, and keeping one-time LUT/decoration pipelines immune to wait-budget drops.
+- **Stutter-free & Ryzen-friendly launcher templates** (`scripts/package/`): exposes `pipeline_wait_ms` (`LARP_PIPELINE_WAIT_MS`, set to `8` ms in `options.ini` to prevent mid-gameplay compile hitches), `preload_threads` (`LARP_PRELOAD_THREADS`, `max`), and `dstorage_workers` (`LARP_DSTORAGE_WORKERS`) in `options.ini` and `bin/launch.ps1`.
 
 ---
 
@@ -28,14 +30,13 @@ manufacturer, developer, or publisher.
 
 ---
 
-## Original Stock Source vs. Enhanced Fork
+## Repository & Prebuilt Binary
 
-Both the **untouched original `larp` release (`1c2a608`)** and our **Community Enhanced Fork** are preserved in this repository:
-
-| Version | Branch / Release | Direct Source ZIP |
+| Version | Branch / Binary | Direct Source ZIP |
 |---|---|---|
 | **ReLarpory (Recommended)** | [`main`](https://github.com/benni2250/ReLarpory/tree/main) / [**Prebuilt `bin/ReLarpory.exe`**](bin/ReLarpory.exe) | [Download Source (.zip)](https://github.com/benni2250/ReLarpory/archive/refs/heads/main.zip) |
 | **Upstream `larp-amd`** | [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) | — |
+| **Upstream `larp`** | [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) | — |
 
 ---
 
@@ -58,14 +59,14 @@ cd ReLarpory
 
 ## 5-Step Quick Start
 
-1. **Build standalone** with `.\build.cmd` (produces `..\ReLarpory-Play\`) — or if you already have an existing Larp folder, place [**`bin/ReLarpory.exe`**](bin/ReLarpory.exe) in its `bin\` folder.
+1. **Build standalone** with `.\build.cmd` (produces `..\ReLarpory-Play\`) — or if you already have an existing Larp folder, drop [**`bin/ReLarpory.exe`**](bin/ReLarpory.exe) into its `bin\` folder (replacing `larp.exe` if your existing `launch.ps1` only looks for `larp.exe`; ReLarpory's `launch.ps1` automatically prefers `ReLarpory.exe`).
 2. **Run `..\ReLarpory-Play\configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
 3. **NVIDIA GPUs — Set Shader Heap once** (open **Windows PowerShell as Administrator** and paste one line):
    ```powershell
-   & "C:\path\to\ReLarpory\bin\ReLarpory.exe" nv-profile --mb 2048
+   & "C:\path\to\ReLarpory-Play\bin\ReLarpory.exe" nv-profile --mb 2048
    ```
    *(Use `--mb 1024` for 8 GB VRAM cards; no NVIDIA Profile Inspector needed!)*
-4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `ReLarpory\bin\ReLarpory.exe`, and set it to **High Performance** (your dedicated GPU).
+4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `ReLarpory-Play\bin\ReLarpory.exe` (or `larp.exe`), and set it to **High Performance** (your dedicated GPU).
 5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
 
 ---
@@ -76,27 +77,27 @@ cd ReLarpory
 
 | Symptom / Error | Cause & Fix |
 |---|---|
-| **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
-| **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | **AMD `amdxc64` shader compiler crash.** Replace `Larp\bin\larp.exe` with [**`bin/larp.exe`**](bin/larp.exe) AND **delete the entire `Larp\cache` folder** before launching so broken cached DXIL is rebuilt. |
-| **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, and set `stream_budget = 2000` in `options.ini`. |
+| **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\ReLarpory-Play\bin\ReLarpory.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
+| **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | **AMD `amdxc64` shader compiler crash.** Update your binary with [**`bin/ReLarpory.exe`**](bin/ReLarpory.exe) AND **delete the entire `cache\` folder** before launching so broken cached DXIL is rebuilt. |
+| **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `ReLarpory.exe` (or `larp.exe`) to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, and set `stream_budget = 2000` in `options.ini`. |
 | **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists — some repacks omit the `graphics\` subfolder. |
 | **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in this build** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`, plus ultrawide `2560x1080`, `3440x1440`, `3840x1600`, `5120x1440`). On older builds, delete `resolution = ...` from `settings.ini`. |
-| **`Error: no replacement shaders: none of these folders exists`** | You ran `larp.exe` outside the full Larp package. Place `larp.exe` inside **`Larp\bin\`** next to `shader-replace\`, `dlss\`, and `fsr\`, and launch via `series-s.cmd` / `series-x.cmd`. |
+| **`Error: no replacement shaders: none of these folders exists`** | You ran `ReLarpory.exe` outside a full play folder. Run `.\build.cmd` or place `ReLarpory.exe` inside **`bin\`** next to `shader-replace\`, `dlss\`, and `fsr\`, and launch via `series-s.cmd` / `series-x.cmd`. |
 | **Keyboard / Mouse / Controller doesn't respond at startup** | Wait for the pipeline compilation bar at the top of the screen to finish! For DualSense/controllers, also **close Steam and DS4Windows** so they don't hijack the controller. |
-| **Where is `controls.ini`? / How to transfer Darner saves?** | `controls.ini` is optional — copy [`docs/controls.example.ini`](docs/controls.example.ini) to `Larp\controls.ini` to customize keys. For saves, copy **both** `saves\` and `storage\` into `Larp\data\7952987A\` ([guide](docs/setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp)). |
-| **Missing voice audio on phone calls** | **Fixed in this build** — ported `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). Update `Larp\bin\larp.exe` to [**`bin/larp.exe`**](bin/larp.exe). |
+| **Where is `controls.ini`? / How to transfer Darner saves?** | `controls.ini` is optional — copy [`docs/controls.example.ini`](docs/controls.example.ini) to `controls.ini` in your play folder to customize keys. For saves, copy **both** `saves\` and `storage\` into `data\7952987A\` ([guide](docs/setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp)). |
+| **Missing voice audio on phone calls** | **Fixed in this build** — ported `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). Update your binary to [**`bin/ReLarpory.exe`**](bin/ReLarpory.exe). |
 
 ---
 
-## Reporting Bugs (`larp zip-logs`)
+## Reporting Bugs (`ReLarpory zip-logs`)
 
 If you hit an issue not covered above, generate a sanitized log archive (your **Windows username is automatically stripped**):
 
 ```powershell
-& "C:\path\to\Larp\bin\larp.exe" zip-logs
+& "C:\path\to\ReLarpory-Play\bin\ReLarpory.exe" zip-logs
 ```
 
-Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/benni2250/ReLarpory/issues)**.
+Attach the generated `logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/benni2250/ReLarpory/issues)**.
 
 ---
 
@@ -128,16 +129,21 @@ Features ported from **Darner** (`GPL-3.0-or-later`) and community patches into 
 
 Requirements: Windows 10/11 x64, Rust (`1.98+` or latest `stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
 
+For a complete standalone package (including compiled replacement shaders and runtime DLLs), run `.\build.cmd`. To build only the executable:
+
 ```powershell
 $env:RUSTUP_TOOLCHAIN = 'stable'
 cargo build --release -p larp
-# Then copy target\release\larp.exe into your Larp\bin\ folder!
+# Produces target\release\ReLarpory.exe — copy into your play folder's bin\ directory
+# (rename to larp.exe if updating an older launcher package that expects bin\larp.exe).
 ```
 
 ---
 
 ## Credits & License
 
+- **[larp-amd](https://github.com/iceboerg00/larp-amd)** and **[larp](https://github.com/gamingwithhomie/larp)** (`GPL-3.0-or-later`).
+- **[ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** (`GPL-3.0-or-later`) for Hor+ ultrawide patches and pause-map cursor alignment.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, and Z-ROX controller hold.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
