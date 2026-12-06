@@ -2187,15 +2187,24 @@ pub(crate) fn due() -> Vec<u64> {
     due
 }
 
-/// Slots that show a texture whose memory the title released: the
-/// submission whose lists were the last sent when the drain heard of it,
-/// the frame then, the slot and the texture.
-static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
+/// One slot showing a texture whose memory the title released: the frame when
+/// the drain heard of it, the submission stamp taken once [`LINGER_FRAMES`]
+/// frames have elapsed (0 until then), the slot and the texture.
+struct Lingering {
+    since: u64,
+    stamp: u64,
+    handle: u64,
+    hosted: Arc<Hosted>,
+}
+
+static LINGER: Mutex<Vec<Lingering>> = Mutex::new(Vec::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
 
-/// Frames a slot keeps a released texture: the title's own wait between a
-/// range's last view and its free (`g_frame_render_counter + 2`).
-const LINGER_FRAMES: u64 = 2;
+/// Frames a slot keeps a released texture before taking its submission stamp:
+/// matches `crate::slotfree::FRAMES` so every list recorded on the render or
+/// update threads before the release has been submitted before the stamp is
+/// taken.
+const LINGER_FRAMES: u64 = 3;
 
 /// The slot at `handle` shows `hosted`, whose memory the title released
 /// (the drain ahead of submission `number`, `Host::texture_drain`). The
@@ -2205,11 +2214,16 @@ const LINGER_FRAMES: u64 = 2;
 /// copy): until it is made from a record ([`hold`] takes the released
 /// texture for what the slot shows, and a record of the same texture is
 /// held on it until its copy runs before every reader), or else until
-/// submission `number` and every one before it have finished and
-/// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
-pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
+/// [`LINGER_FRAMES`] frames have gone by and every submission started by
+/// then has finished ([`lingered`]).
+pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, _number: u64) {
     add(LINGER_BEGUN, 1);
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((number, crate::frame::current(), handle, hosted));
+    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push(Lingering {
+        since: crate::frame::current(),
+        stamp: 0,
+        handle,
+        hosted,
+    });
     LINGERING.fetch_add(1, Relaxed);
 }
 
@@ -2225,6 +2239,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         return Vec::new();
     }
     let frame = crate::frame::current();
+    let started = crate::host::started();
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
     {
@@ -2234,14 +2249,17 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
         let mut i = 0;
         while i < all.len() {
-            let (number, since, handle, _) = &all[i];
-            if *number <= finished
-                && since + LINGER_FRAMES <= frame
-                && !holding.as_ref().is_some_and(|h| h.contains_key(handle))
-                && !freed_held(handle)
+            let entry = &mut all[i];
+            if entry.stamp == 0 && frame >= entry.since.saturating_add(LINGER_FRAMES) {
+                entry.stamp = started.max(1);
+            }
+            if entry.stamp != 0
+                && entry.stamp <= finished
+                && !holding.as_ref().is_some_and(|h| h.contains_key(&entry.handle))
+                && !freed_held(&entry.handle)
             {
-                let (_, _, handle, hosted) = all.swap_remove(i);
-                over.push((handle, hosted));
+                let done = all.swap_remove(i);
+                over.push((done.handle, done.hosted));
             } else {
                 i += 1;
             }

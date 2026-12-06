@@ -122,13 +122,28 @@ unsafe impl Send for Host {}
 // SAFETY: as above.
 unsafe impl Sync for Host {}
 
-/// Host objects the title let go of while a submission may still use them
-/// (a texture its descriptors name, a descriptor slot's old resource), by
-/// the submission count they wait for. The title's descriptor writes and
-/// releases reach the host at once, from its own threads, while the host
-/// runs a submission: freeing there is a GPU page fault on the freed
-/// texture (a device hang).
-static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+/// Frames a retired host GPU object waits before taking its submission stamp
+/// (`crate::slotfree::FRAMES`): while recording threads or held queues still
+/// hold lists for frames in flight, dropping a resource as soon as
+/// `FINISHED >= STARTED` (for instance after a pipeline compile stall drains
+/// the GPU) can free VRAM still named by descriptors or indirect commands.
+const RETIRE_FRAMES: u64 = 3;
+
+/// One entry in [`RETIRED`]: either two-stage (`frame != u64::MAX`, waits
+/// [`RETIRE_FRAMES`] frames then takes `stamp = STARTED.max(1)`) or
+/// single-stage (`frame == u64::MAX`, waits only for `stamp <= finished`).
+struct RetiredEntry {
+    frame: u64,
+    stamp: u64,
+    #[allow(dead_code)]
+    object: Retired,
+}
+
+/// Host objects the title let go of while in-flight or open lists may still
+/// reference them (textures, depth twins, shadow buffers, acceleration
+/// structures, sparse heaps, HUD panels), plus single-submission staging
+/// buffers and completion callbacks (`retire_submitted`).
+static RETIRED: Mutex<Vec<RetiredEntry>> = Mutex::new(Vec::new());
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -465,6 +480,7 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
+    bury(finished());
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -742,9 +758,30 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
     }
 }
 
-/// Drops `object` once every submission running now has finished: at once
-/// if none is.
+/// Drops `object` safely after [`RETIRE_FRAMES`] frames have begun and every
+/// submission started by then has finished. Before frame 1 starts (startup /
+/// unit tests with an idle GPU), drops immediately so pre-render init and
+/// tests do not retain objects.
 pub(crate) fn retire<T: 'static>(object: T) {
+    let frame = crate::frame::current();
+    let started = STARTED.load(Ordering::Acquire);
+    if frame == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        drop(object);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    RETIRED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(RetiredEntry { frame, stamp: 0, object: Retired(Box::new(object)) });
+}
+
+/// Drops `object` once every submission running now (`STARTED`) has finished:
+/// at once if none is. Use ONLY for completion callbacks (`rt::Remake`) and
+/// single-submission temporary upload staging buffers that no open recording
+/// list or descriptor slot can reference.
+pub(crate) fn retire_submitted<T: 'static>(object: T) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
@@ -755,19 +792,29 @@ pub(crate) fn retire<T: 'static>(object: T) {
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+        .push(RetiredEntry { frame: u64::MAX, stamp: started, object: Retired(Box::new(object)) });
 }
 
-/// Drops what waited for submissions up to `finished`.
+/// Advances two-stage retirements whose frame wait has elapsed and drops what
+/// waited for submissions up to `finished`.
 fn bury(finished: u64) {
-    let done: Vec<(u64, Retired)> = {
+    bury_at(crate::frame::current(), STARTED.load(Ordering::Acquire), finished);
+}
+
+fn bury_at(frame: u64, started: u64, finished: u64) {
+    let done: Vec<RetiredEntry> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
             return;
         }
+        for entry in retired.iter_mut() {
+            if entry.stamp == 0 && frame >= entry.frame.saturating_add(RETIRE_FRAMES) {
+                entry.stamp = started.max(1);
+            }
+        }
         let (done, keep) = std::mem::take(&mut *retired)
             .into_iter()
-            .partition(|(at, _)| *at <= finished);
+            .partition(|entry| entry.stamp != 0 && entry.stamp <= finished);
         *retired = keep;
         done
     };
@@ -6119,7 +6166,7 @@ impl Host {
             // by its arena until then).
             for send in up {
                 if send.own_buffer() {
-                    retire(send.upload);
+                    retire_submitted(send.upload);
                 }
                 retire(send.copy);
             }
@@ -6137,7 +6184,7 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                crate::barriers::uav_before_copy(&list, false);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
@@ -6160,7 +6207,7 @@ impl Host {
             // Until this submission has finished (it is counted started);
             // an arena's piece is kept by its arena until then.
             if send.own_buffer() {
-                retire(send.upload);
+                retire_submitted(send.upload);
             }
             held.push(send.copy);
         }
@@ -6307,7 +6354,7 @@ impl Host {
         // written (a piece's own buffer is let go when its piece's release
         // has settled, which can be before the copy has run).
         for c in copies {
-            retire(c.from);
+            retire_submitted(c.from);
             retire(c.to);
         }
     }
@@ -6443,7 +6490,7 @@ impl Host {
         // Until this submission has finished (it is counted started).
         for upload in drained.uploads {
             if let Some(buffer) = upload.buffer() {
-                retire(buffer);
+                retire_submitted(buffer);
             }
         }
         for handle in drained.mirrors {
@@ -6598,7 +6645,7 @@ impl Host {
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         for buffer in buffers {
-            retire(buffer);
+            retire_submitted(buffer);
         }
         drop(seen);
         drop(ops);
@@ -6678,7 +6725,7 @@ impl Host {
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         for u in uploads {
-            retire(u.buffer);
+            retire_submitted(u.buffer);
             retire(u.host);
         }
     }
@@ -9909,10 +9956,7 @@ impl HostList {
                 // common state, taken to the copy state by the copy),
                 // which the list's draws then read.
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                crate::barriers::uav_before_copy(list, self.is_compute());
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -10139,10 +10183,7 @@ impl HostList {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
             // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
+            crate::barriers::uav_before_copy(&self.list, self.is_compute());
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
@@ -13595,5 +13636,61 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod retire_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    struct Flag(Arc<AtomicBool>);
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn two_stage_retire_waits_frames_and_stamp() {
+        let _guard = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        drop(_guard);
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push(RetiredEntry {
+            frame: 10,
+            stamp: 0,
+            object: Retired(Box::new(Flag(dropped.clone()))),
+        });
+
+        // Even when GPU is idle (finished == started), must stay alive for < RETIRE_FRAMES.
+        bury_at(10, 50, 50);
+        assert!(!dropped.load(Ordering::SeqCst));
+        bury_at(12, 55, 55);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        // At frame 10 + RETIRE_FRAMES, stamp is taken (= started = 60); while finished < 60, still alive.
+        bury_at(10 + RETIRE_FRAMES, 60, 58);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        // Once submission 60 finishes, the object is finally dropped.
+        bury_at(10 + RETIRE_FRAMES, 62, 60);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn single_stage_retire_drops_at_stamp() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push(RetiredEntry {
+            frame: u64::MAX,
+            stamp: 70,
+            object: Retired(Box::new(Flag(dropped.clone()))),
+        });
+
+        bury_at(10, 72, 69);
+        assert!(!dropped.load(Ordering::SeqCst));
+        bury_at(10, 72, 70);
+        assert!(dropped.load(Ordering::SeqCst));
     }
 }

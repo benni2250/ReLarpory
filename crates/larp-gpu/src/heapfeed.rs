@@ -1803,11 +1803,11 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for buf in own_buffers {
-        crate::host::retire(buf);
+        crate::host::retire_submitted(buf);
     }
     for q in queued {
         if q.arena.is_none() {
-            crate::host::retire(q.buffer);
+            crate::host::retire_submitted(q.buffer);
         }
     }
 }
