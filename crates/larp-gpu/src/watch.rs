@@ -17,7 +17,7 @@
 //! A system call writing into a guarded block fails (none is known to).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
@@ -43,6 +43,11 @@ struct Journal {
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
     kept: bool,
+    /// Cached `VirtualQuery` reservation spans (`region_first_page -> (region_end_page, alloc_base)`)
+    /// so `ask_ahead` / `ask_once` group pieces within the same `VirtualAlloc`
+    /// reservation instead of failing `GetWriteWatch` and bisecting every submission.
+    resv: BTreeMap<usize, (usize, usize)>,
+    resv_gen: u64,
 }
 
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
@@ -52,7 +57,49 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
+    resv: BTreeMap::new(),
+    resv_gen: 0,
 });
+
+/// Bumped in [`unguarded`] whenever title memory mappings change so `Journal::resv`
+/// is invalidated lazily without taking `JOURNAL` under `GUARDS`.
+static RESV_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the `AllocationBase` of `page` (0 if query fails), caching contiguous
+/// `VirtualQuery` regions in `j.resv`.
+fn reservation_base(j: &mut Journal, page: usize) -> usize {
+    let rev = RESV_GEN.load(Ordering::Acquire);
+    if j.resv_gen != rev {
+        j.resv.clear();
+        j.resv_gen = rev;
+    }
+    if let Some((_, &(end, alloc_base))) = j.resv.range(..=page).next_back()
+        && page < end
+    {
+        return alloc_base;
+    }
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain out struct filled by VirtualQuery.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let n = crate::vmcalls::timed(
+        || unsafe { VirtualQuery((page * PAGE) as *const _, &mut info, size_of_val(&info)) },
+        |_| crate::vmcalls::Vm::Query,
+    );
+    if n == 0 || info.RegionSize == 0 {
+        return 0;
+    }
+    let alloc_base = info.AllocationBase as usize;
+    let first = (info.BaseAddress as usize) / PAGE;
+    let end = (info.BaseAddress as usize).saturating_add(info.RegionSize).div_ceil(PAGE);
+    if end > first && alloc_base != 0 {
+        // Keep cache bounded in pathological remap workloads.
+        if j.resv.len() >= 4096 {
+            j.resv.clear();
+        }
+        j.resv.insert(first, (end, alloc_base));
+    }
+    alloc_base
+}
 
 /// Mirrors `Journal::kept` so callers can skip redundant `ask_ahead` /
 /// `ask_ahead_done` work without acquiring `GUARDS` or `JOURNAL`.
@@ -115,10 +162,12 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
+        let resv = reservation_base(j, first);
         let mut k = i + 1;
         while k < pieces.len()
             && pieces[k].0 <= last + AHEAD_GAP
             && last.max(pieces[k].1) - first <= AHEAD_MAX
+            && (resv == 0 || reservation_base(j, pieces[k].0) == resv)
         {
             last = last.max(pieces[k].1);
             k += 1;
@@ -186,28 +235,68 @@ pub(crate) fn ask_ahead_done() {
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let _zone = larp_tracy::zone!("write watch: one asking");
     ask_once_end();
-    ask_ahead(ranges);
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1)
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    if pieces.is_empty() {
+        return;
+    }
+    // Filter known views once under a single `GUARDS` lock (previously locked
+    // once in `ask_ahead` and again per range in the fallback loop).
+    {
+        let g = guards();
+        let before = pieces.len();
+        pieces.retain(|p| !known_view(&g, p.0));
+        for _ in pieces.len()..before {
+            crate::vmcalls::spared();
+        }
+    }
+    if pieces.is_empty() {
+        return;
+    }
+    pieces.sort_unstable();
+    // Deduplicate overlapping/contained page ranges before grouping.
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(pieces.len());
+    for (first, last) in pieces {
+        if let Some(prev) = merged.last_mut()
+            && first <= prev.1
+        {
+            prev.1 = prev.1.max(last);
+        } else {
+            merged.push((first, last));
+        }
+    }
     let mut j = journal_write();
     let j = &mut *j;
-    if j.ahead.is_empty() {
-        // `ask_ahead` asked nothing (fewer than two ranges).
-        j.asked += 1;
-        j.ahead_asked = j.asked;
+    j.asked += 1;
+    j.ahead_asked = j.asked;
+    j.ahead.clear();
+    let mut i = 0;
+    while i < merged.len() {
+        let first = merged[i].0;
+        let mut last = merged[i].1;
+        let resv = reservation_base(j, first);
+        let mut k = i + 1;
+        while k < merged.len()
+            && merged[k].0 <= last + AHEAD_GAP
+            && last.max(merged[k].1) - first <= AHEAD_MAX
+            && (resv == 0 || reservation_base(j, merged[k].0) == resv)
+        {
+            last = last.max(merged[k].1);
+            k += 1;
+        }
+        if k - i >= 2 {
+            ask_run(j, &merged[i..k]);
+        } else if ask_kernel(j, first, last) {
+            j.ahead.push((first, last));
+        }
+        i = k;
     }
-    // `ask_ahead` leaves a range that lies alone to `writes`, which asks
-    // once per flush: with one asking for the submission that was every
-    // such range asked again at each of its 70 flushes (one run: 2,300
-    // askings a frame with the switch on, as without it). They are asked
-    // here, once; what is not write-watched stays with `writes`.
-    for &(start, end) in ranges {
-        if start >= end {
-            continue;
-        }
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if known_view(&guards(), first) {
-            crate::vmcalls::spared();
-            continue;
-        }
+    // Any piece split off by a fallback bisection inside `ask_run` that was
+    // left alone is asked individually here, once, under the same lock.
+    for &(first, last) in &merged {
         if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
             j.ahead.push((first, last));
         }
@@ -334,6 +423,23 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
+/// Zero-allocation version of [`writes`]: fills a thread-local scratch buffer
+/// under the journal lock, releases the lock, and passes `(now, written)` to `f`.
+pub(crate) fn with_writes<R>(start: usize, end: usize, f: impl FnOnce(u64, &[(usize, u64)]) -> R) -> Option<R> {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let mut buf = SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    buf.clear();
+    let now = writes_into(first, last, start, end, &mut buf);
+    let result = now.map(|n| f(n, &buf));
+    buf.clear();
+    SCRATCH.with(|s| *s.borrow_mut() = buf);
+    result
+}
+
 /// The pages of `[start, end)` (whole pages) as last written, for pages
 /// written since tracking began: `(page number, asking)` in page order, and
 /// this asking's number, which is higher than any in the list but those the
@@ -341,34 +447,30 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// view memory, which is guarded.
 pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let mut out = Vec::new();
+    let now = writes_into(first, last, start, end, &mut out)?;
+    Some((now, out))
+}
+
+fn writes_into(first: usize, last: usize, start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
-    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Fast read-only path: when asked ahead for the submission, parallel
     // refresh threads share the journal without serializing on a mutex.
     {
         let j = journal_read();
         if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
-            return Some((
-                j.ahead_asked,
-                j.written
-                    .range(first..last)
-                    .map(|(&p, &w)| (p, w))
-                    .collect(),
-            ));
+            out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+            return Some(j.ahead_asked);
         }
     }
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
     if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
-        return Some((
-            j.ahead_asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-        ));
+        out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+        return Some(j.ahead_asked);
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -399,6 +501,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
         calls::note(1, first, last, failed);
         calls::covered(first, last, start, end);
     }
+    let _ = (start, end);
     let guarded = if failed {
         count = 0;
         #[cfg(feature = "diagnostics")]
@@ -431,13 +534,8 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     for page in guarded {
         written.insert(page, now);
     }
-    Some((
-        now,
-        written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
+    out.extend(written.range(first..last).map(|(&p, &w)| (p, w)));
+    Some(now)
 }
 
 /// Guarded blocks of view memory.
@@ -1476,6 +1574,8 @@ pub fn title_memory_view_again(at: usize, len: usize) {
 /// [`title_memory_remapped`] and [`title_memory_view_again`]: the views
 /// told of `[at, at + len)` are forgotten and its guards given up.
 fn unguarded(at: usize, len: usize) {
+    // Invalidate cached `VirtualQuery` reservation spans lazily (lock-free).
+    RESV_GEN.fetch_add(1, Ordering::Release);
     // The views the runtime told us of there are no longer what it shows.
     crate::titleviews::views_gone(at, len);
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
