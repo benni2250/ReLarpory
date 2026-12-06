@@ -54,8 +54,9 @@ Two possibilities:
   3. Press **`F10`** in-game and set **Texture Detail** to **`-1`** if VRAM still hits 100%.
   4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB).
 - **Stutters / frame drops in new areas:**
-  - Ensure the game and `Larp\cache` are on an **NVMe SSD** (not an HDD).
-  - After updating GPU drivers, delete `Larp\cache` once so pipelines rebuild cleanly for the new driver.
+  - Ensure the game and `Larp\cache` are on an **NVMe SSD** (not an HDD; you can move `cache\pipelines` with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `settings.ini`).
+  - Optional tuning flags: `LARP_PIPELINE_WAIT_MS=8` (8 ms per-frame graphics pipeline wait budget), `LARP_KEPT_MIPS_MB=512` (8–12 GB VRAM relief), `LARP_KEEP_GRAPHICS_PIPELINES=1` (keep *all* warmed graphics PSOs — **64 GB+ RAM only**), and `LARP_WAIT_SPIN_US=50` (opt-in wait polling, off by default, capped at 200 µs).
+  - Native Windows caches are automatically scoped by GPU and driver version (`blobs-windows-v1-...`).
 
 ---
 
