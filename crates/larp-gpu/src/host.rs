@@ -2669,6 +2669,9 @@ struct CardWork {
 struct CardInflight {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    /// Fused single-pass compare+fetch pipeline (`CARD_COMPARE_AND_FETCH`),
+    /// eliminating the mid-list NULL-UAV barrier and second dispatch wave.
+    fused: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     /// PC memory, mapped (buffer, mapping, bytes): dword 0 the counter of
     /// tickets, then one dword per dword of `CardWork::differs`, the entry
     /// of that piece.
@@ -2783,6 +2786,24 @@ pub(crate) fn card_fetch_root_signature(device: &ID3D12Device) -> windows::core:
     )
 }
 
+/// [`CARD_COMPARE_AND_FETCH`]'s root signature: 8 constants, `now` (t0),
+/// `hashes` (u0), `differs` (u1), `table` (u2), and `fetched` (u3).
+pub(crate) fn card_compare_and_fetch_root_signature(
+    device: &ID3D12Device,
+) -> windows::core::Result<ID3D12RootSignature> {
+    root_signature_from_params(
+        device,
+        &[
+            root_param_constants(0, 8),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 2),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 3),
+        ],
+    )
+}
+
 /// The compare of a declared range of a copy in the card's memory with
 /// its bytes from before, a group of 64 threads per 64 KiB piece (cut at
 /// multiples of 64 KiB of title memory, as `Shadow::card_piece` cuts
@@ -2850,12 +2871,18 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     h ^= h >> 16;
     part[t] = h;
     GroupMemoryBarrierWithGroupSync();
+    if (t < 32u) part[t] += part[t + 32u];
+    GroupMemoryBarrierWithGroupSync();
+    if (t < 16u) part[t] += part[t + 16u];
+    GroupMemoryBarrierWithGroupSync();
+    if (t < 8u) part[t] += part[t + 8u];
+    GroupMemoryBarrierWithGroupSync();
+    if (t < 4u) part[t] += part[t + 4u];
+    GroupMemoryBarrierWithGroupSync();
+    if (t < 2u) part[t] += part[t + 2u];
+    GroupMemoryBarrierWithGroupSync();
     if (t != 0u || group.x >= pieces) return;
-    uint4 all = uint4(0u, 0u, 0u, 0u);
-    [loop]
-    for (uint i = 0u; i < 64u; i++) {
-        all += part[i];
-    }
+    uint4 all = part[0] + part[1];
     uint hw = piece * 4u;
     if (compare != 0u) {
         uint4 old = uint4(hashes[hw], hashes[hw + 1u], hashes[hw + 2u], hashes[hw + 3u]);
@@ -3015,6 +3042,104 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
             for (uint at = lo + t * 16u; at < hi; at += 1024u) {
                 uint w = at / 4u;
                 uint d = into + (at - lo) / 4u;
+                fetched[d] = now[w];
+                fetched[d + 1u] = now[w + 1u];
+                fetched[d + 2u] = now[w + 2u];
+                fetched[d + 3u] = now[w + 3u];
+            }
+        }
+    }
+}
+"#;
+
+/// Fused single-pass compare + inflight fetch for flown submissions: hashes
+/// each 64 KiB piece with 6-step parallel LDS reduction, updates `hashes` and
+/// `differs`, allocates a ticket when changed, and immediately streams the
+/// cache-hot piece into `fetched` — eliminating the global UAV barrier and
+/// second dispatch wave between [`CARD_COMPARE_WIDE`] and [`CARD_FETCH`].
+pub(crate) const CARD_COMPARE_AND_FETCH: &str = r#"
+#define SLOT 65552u
+#define NONE 0xffffffffu
+cbuffer Span : register(b0) {
+    uint first;
+    uint skew;
+    uint size;
+    uint pieces;
+    uint out_at;
+    uint landed;
+    uint slots;
+    uint groups;
+};
+StructuredBuffer<uint> now : register(t0);
+RWStructuredBuffer<uint> hashes : register(u0);
+RWStructuredBuffer<uint> differs : register(u1);
+RWStructuredBuffer<uint> table : register(u2);
+RWStructuredBuffer<uint> fetched : register(u3);
+groupshared uint4 part[64];
+groupshared uint ticket;
+[numthreads(64, 1, 1)]
+void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
+    [loop]
+    for (uint i = group.x; i < pieces; i += groups) {
+        uint piece = first + i;
+        uint lo = piece * 65536u;
+        lo = lo > skew ? lo - skew : 0u;
+        uint hi = min((piece + 1u) * 65536u - skew, size);
+        lo = lo & ~15u;
+        hi = (hi + 15u) & ~15u;
+        uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) ^ ((t + 1u) * 0x9E3779B1u);
+        [loop]
+        for (uint at = lo + t * 16u; at < hi; at += 1024u) {
+            uint w = at / 4u;
+            uint4 v = uint4(now[w], now[w + 1u], now[w + 2u], now[w + 3u]);
+            h = (h ^ v) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15);
+        }
+        h = (h ^ (h >> 16)) * 0x85EBCA6Bu;
+        h += h.yzwx;
+        h = (h ^ (h >> 13)) * 0xC2B2AE35u;
+        h += h.zwxy;
+        h ^= h >> 16;
+        part[t] = h;
+        GroupMemoryBarrierWithGroupSync();
+        if (t < 32u) part[t] += part[t + 32u];
+        GroupMemoryBarrierWithGroupSync();
+        if (t < 16u) part[t] += part[t + 16u];
+        GroupMemoryBarrierWithGroupSync();
+        if (t < 8u) part[t] += part[t + 8u];
+        GroupMemoryBarrierWithGroupSync();
+        if (t < 4u) part[t] += part[t + 4u];
+        GroupMemoryBarrierWithGroupSync();
+        if (t < 2u) part[t] += part[t + 2u];
+        GroupMemoryBarrierWithGroupSync();
+        if (t == 0u) {
+            uint4 all = part[0] + part[1];
+            uint hw = piece * 4u;
+            uint4 old = uint4(hashes[hw], hashes[hw + 1u], hashes[hw + 2u], hashes[hw + 3u]);
+            bool changed = any(all != old);
+            differs[(out_at / 4u) + i] = changed ? 1u : 0u;
+            hashes[hw] = all.x;
+            hashes[hw + 1u] = all.y;
+            hashes[hw + 2u] = all.z;
+            hashes[hw + 3u] = all.w;
+            uint entry = NONE;
+            if (changed) {
+                uint k;
+                InterlockedAdd(table[0], 1u, k);
+                entry = k;
+            }
+            table[1u + (out_at / 4u) + i] = entry;
+            ticket = entry;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        uint k = ticket;
+        GroupMemoryBarrierWithGroupSync();
+        if (k != NONE && (k - landed) < slots) {
+            uint into = (k % slots) * (SLOT / 4u);
+            [loop]
+            for (uint at2 = lo + t * 16u; at2 < hi; at2 += 1024u) {
+                uint w = at2 / 4u;
+                uint d = into + (at2 - lo) / 4u;
                 fetched[d] = now[w];
                 fetched[d + 1u] = now[w + 1u];
                 fetched[d + 2u] = now[w + 2u];
@@ -7065,9 +7190,44 @@ impl Host {
                     },
                     ..Default::default()
                 })?;
+                let fused = (|| -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+                    let mut fused_code: Option<ID3DBlob> = None;
+                    D3DCompile(
+                        CARD_COMPARE_AND_FETCH.as_ptr().cast(),
+                        CARD_COMPARE_AND_FETCH.len(),
+                        windows::core::s!("card compare and fetch"),
+                        None,
+                        None,
+                        windows::core::s!("main"),
+                        windows::core::s!("cs_5_1"),
+                        0,
+                        0,
+                        &mut fused_code,
+                        None,
+                    )?;
+                    let fused_code = fused_code.ok_or_else(windows::core::Error::empty)?;
+                    let fused_root = card_compare_and_fetch_root_signature(&self.device)?;
+                    let fused_bytes = std::slice::from_raw_parts(
+                        fused_code.GetBufferPointer().cast::<u8>(),
+                        fused_code.GetBufferSize(),
+                    );
+                    let fused_pso: ID3D12PipelineState = self.device.CreateComputePipelineState(
+                        &D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            pRootSignature: std::mem::transmute_copy(&fused_root),
+                            CS: D3D12_SHADER_BYTECODE {
+                                pShaderBytecode: fused_bytes.as_ptr().cast(),
+                                BytecodeLength: fused_bytes.len(),
+                            },
+                            ..Default::default()
+                        },
+                    )?;
+                    Ok((fused_root, fused_pso))
+                })()
+                .ok();
                 Ok(CardInflight {
                     root,
                     pso,
+                    fused,
                     table: (table, table_data as usize, 4 + results),
                     fetched: (fetched, fetched_data as usize, slots),
                     landed: 0,
@@ -7413,54 +7573,93 @@ impl Host {
                             }),
                         },
                     }]);
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
-                        let Some((_, Some(before), size)) = r.shadow.card_sides() else {
-                            continue;
-                        };
-                        let store = flown;
-                        let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
-                        list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(r.span.pieces, 1, 1);
-                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                    }
-                    // The fetch inside the flight (`inflight_fetch`): behind
-                    // every compare of the list, the pieces they flagged go
-                    // to slots in the PC's memory.
-                    if flown && let Some(inflight) = &work.inflight {
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                    pResource: std::mem::ManuallyDrop::new(None),
-                                }),
-                            },
-                        }]);
-                        list.SetComputeRootSignature(&inflight.root);
-                        list.SetPipelineState(&inflight.pso);
-                        list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
+                    if flown
+                        && let Some(inflight) = &work.inflight
+                        && let Some((fused_root, fused_pso)) = &inflight.fused
+                    {
+                        // Single fused pass: hash-compare + update hashes + allocate
+                        // ticket + copy cache-hot flagged pieces in one dispatch wave
+                        // with zero mid-list NULL-UAV barrier.
+                        list.SetComputeRootSignature(fused_root);
+                        list.SetPipelineState(fused_pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(4, inflight.table.0.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(5, inflight.fetched.0.GetGPUVirtualAddress());
                         let mut every = true;
                         for r in plan.ranges.iter().filter(|r| r.compared) {
-                            let Some((_, Some(_), size)) = r.shadow.card_sides() else {
+                            let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                                 every = false;
                                 continue;
                             };
                             let groups = r.span.pieces.clamp(1, 65535);
-                            let constants =
-                                [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, inflight.landed, inflight.fetched.2, groups];
+                            let constants = [
+                                r.span.first,
+                                r.span.skew,
+                                size as u32,
+                                r.span.pieces,
+                                r.at * 4,
+                                inflight.landed,
+                                inflight.fetched.2,
+                                groups,
+                            ];
                             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
                             list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                             list.Dispatch(groups, 1, 1);
+                            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         }
                         plan.inflight = every;
                         plan.inflight_landed = inflight.landed;
+                    } else {
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        for r in plan.ranges.iter().filter(|r| r.compared) {
+                            let Some((_, Some(before), size)) = r.shadow.card_sides() else {
+                                continue;
+                            };
+                            let store = flown;
+                            let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
+                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                            list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                            list.Dispatch(r.span.pieces, 1, 1);
+                            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                        // The fetch inside the flight (`inflight_fetch`): behind
+                        // every compare of the list, the pieces they flagged go
+                        // to slots in the PC's memory.
+                        if flown && let Some(inflight) = &work.inflight {
+                            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                        pResource: std::mem::ManuallyDrop::new(None),
+                                    }),
+                                },
+                            }]);
+                            list.SetComputeRootSignature(&inflight.root);
+                            list.SetPipelineState(&inflight.pso);
+                            list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
+                            let mut every = true;
+                            for r in plan.ranges.iter().filter(|r| r.compared) {
+                                let Some((_, Some(_), size)) = r.shadow.card_sides() else {
+                                    every = false;
+                                    continue;
+                                };
+                                let groups = r.span.pieces.clamp(1, 65535);
+                                let constants =
+                                    [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, inflight.landed, inflight.fetched.2, groups];
+                                list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                                list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                                list.Dispatch(groups, 1, 1);
+                            }
+                            plan.inflight = every;
+                            plan.inflight_landed = inflight.landed;
+                        }
                     }
                     crate::cardzones::layer_close(list);
                     list.Close()?;
@@ -13884,5 +14083,45 @@ mod retire_tests {
         assert!(!dropped.load(Ordering::SeqCst));
         bury_at(10, 72, 70);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn card_compute_shaders_compile_cs_5_1() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        for (name, src) in [
+            ("CARD_COMPARE_WIDE", CARD_COMPARE_WIDE),
+            ("CARD_FETCH", CARD_FETCH),
+            ("CARD_COMPARE_AND_FETCH", CARD_COMPARE_AND_FETCH),
+        ] {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            let res = unsafe {
+                D3DCompile(
+                    src.as_ptr().cast(),
+                    src.len(),
+                    windows::core::s!("card_shader_test"),
+                    None,
+                    None,
+                    windows::core::s!("main"),
+                    windows::core::s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            if let Err(e) = res {
+                let msg = errors
+                    .as_ref()
+                    .map(|b| unsafe {
+                        let s = std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize());
+                        String::from_utf8_lossy(s).into_owned()
+                    })
+                    .unwrap_or_default();
+                panic!("{name} failed to compile ({e}): {msg}");
+            }
+            assert!(code.is_some(), "{name} produced empty bytecode");
+        }
     }
 }
