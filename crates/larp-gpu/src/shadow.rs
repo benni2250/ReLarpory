@@ -823,11 +823,29 @@ struct Workers {
     more: std::sync::Condvar,
 }
 
-/// The jobs of one call of [`wide`] not yet taken: the call's number and
-/// the jobs.
+struct WideDone {
+    remaining: std::sync::atomic::AtomicUsize,
+    done: Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+impl WideDone {
+    #[inline]
+    fn finish(&self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let mut flag = self.done.lock().unwrap_or_else(|e| e.into_inner());
+            *flag = true;
+            self.cv.notify_all();
+        }
+    }
+}
+
+/// The jobs of one call of [`wide`] not yet taken: the call's number,
+/// the jobs, and their shared atomic completion signal.
 struct WideBatch {
     id: u64,
     jobs: std::collections::VecDeque<Job>,
+    done: Arc<WideDone>,
 }
 
 thread_local! {
@@ -855,11 +873,14 @@ pub(crate) fn wide_stats() -> [u64; 7] {
 }
 
 /// The next job: the first batch's; empty batches are let go.
-fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
+fn next_job(batches: &mut Vec<WideBatch>) -> Option<(Job, Arc<WideDone>)> {
     let pick = batches.iter().position(|b| !b.jobs.is_empty())?;
-    let job = batches[pick].jobs.pop_front();
-    batches.retain(|b| !b.jobs.is_empty());
-    job
+    let job = batches[pick].jobs.pop_front()?;
+    let done = batches[pick].done.clone();
+    if batches[pick].jobs.is_empty() {
+        batches.remove(pick);
+    }
+    Some((job, done))
 }
 
 fn workers() -> &'static Workers {
@@ -876,18 +897,19 @@ fn workers() -> &'static Workers {
                 crate::host::frame_thread();
                 let workers = WORKERS.get().expect("made above");
                 loop {
-                    let job = {
+                    let (job, done) = {
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                         loop {
-                            if let Some(job) = next_job(&mut jobs) {
-                                break job;
+                            if let Some(item) = next_job(&mut jobs) {
+                                break item;
                             }
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
                     };
                     let _zone = larp_tracy::zone!("refresh job");
                     job();
+                    done.finish();
                 }
             });
         }
@@ -910,52 +932,49 @@ fn wide(jobs: Vec<Job>) {
     let behind = WIDE_BEHIND.with(|b| b.get());
     let started = std::time::Instant::now();
     let workers = workers();
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let done = Arc::new(WideDone {
+        remaining: std::sync::atomic::AtomicUsize::new(jobs.len()),
+        done: Mutex::new(false),
+        cv: std::sync::Condvar::new(),
+    });
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let jobs = jobs
-            .into_iter()
-            .map(|job| {
-                let left = left.clone();
-                Box::new(move || {
-                    job();
-                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        left.1.notify_all();
-                    }
-                }) as Job
-            })
-            .collect();
-        queue.push(WideBatch { id, jobs });
+        queue.push(WideBatch {
+            id,
+            jobs: jobs.into(),
+            done: done.clone(),
+        });
     }
     workers.more.notify_all();
     loop {
-        let job = {
+        let item = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
             // Whatever is at the head of the line.
             let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
-            let job = next_job(&mut queue);
-            if foreign && job.is_some() {
+            let item = next_job(&mut queue);
+            if foreign && item.is_some() {
                 WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
             }
-            job
+            item
         };
-        match job {
-            Some(job) => {
+        match item {
+            Some((job, item_done)) => {
                 let _zone = larp_tracy::zone!("refresh job");
-                job()
+                job();
+                item_done.finish();
             }
             None => break,
         }
     }
     let ran = started.elapsed();
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    let rem = done.remaining.load(Ordering::Acquire);
+    if rem > 0 {
+        let mut flag = done.done.lock().unwrap_or_else(|e| e.into_inner());
+        let _noted = crate::stall::doing(crate::stall::Doing::WideWait, rem as u64);
+        while !*flag {
+            flag = done.cv.wait(flag).unwrap_or_else(|e| e.into_inner());
+        }
     }
-    drop(n);
     let at = if behind { 3 } else { 0 };
     WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
     WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
