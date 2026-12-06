@@ -1479,8 +1479,29 @@ pub(crate) struct Record {
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
-    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+    staged_record_from_words(read_record::<8>(handle))
+}
+
+/// Converts 8 dwords already read via [`read_record`] into a staged [`Record`].
+#[inline]
+pub(crate) fn staged_record_from_words(words: [u32; 8]) -> Option<Record> {
+    let [tag, i, generation, a, b, c, d, e] = words;
+    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT)
+        .then_some(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
+/// Reads the 32-byte descriptor record at `handle` once under its seqlock,
+/// returning both its raw `[u64; 4]` words and its staged [`Record`] (if any).
+#[inline]
+pub(crate) fn read_raw_and_staged(handle: u64) -> ([u64; 4], Option<Record>) {
+    let words = read_record::<8>(handle);
+    let raw = [
+        u64::from(words[0]) | (u64::from(words[1]) << 32),
+        u64::from(words[2]) | (u64::from(words[3]) << 32),
+        u64::from(words[4]) | (u64::from(words[5]) << 32),
+        u64::from(words[6]) | (u64::from(words[7]) << 32),
+    ];
+    (raw, staged_record_from_words(words))
 }
 
 /// A description of `N` words, if the title passes one.

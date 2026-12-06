@@ -3098,12 +3098,6 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong
 /// (counted by pair in the format views' line).
-fn fits(texture: &ID3D12Resource, format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
-    // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
-    fits_meta(d.Flags, d.Format, format, unordered, casts)
-}
-
 fn fits_meta(
     flags: D3D12_RESOURCE_FLAGS,
     own_format: DXGI_FORMAT,
