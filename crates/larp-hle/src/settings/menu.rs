@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, When};
+use larp_game::settings::{Page, Target, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use super::{Pick, QUEUED, State, file, save, state};
