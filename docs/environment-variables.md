@@ -78,3 +78,4 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_PIPELINE_CACHE_DIR` | `<folder>` | `cache\pipelines` | Moves the compiled pipeline cache folder (`pipeline_cache_dir` in `settings.ini` also supported; env var wins). |
 | `LARP_PIPELINE_HOLD_PRIORITY` | `normal` | below-normal | Opt-in: raises pipeline compiler workers to normal priority while held at the startup menu. |
 | `LARP_MEMORY_ORPHANS` | `0`, `1` | `0` | Experimental opt-in: releases orphaned numbered host copies earlier when only their table holds them (`#468`). |
+| `LARP_AUDIO_LOCK` | `1` to enable, `0`/`off` to disable | off | Locks APU heap pages (XMA input and rings) in the process's working set, up to 1 GiB, so a long session that has paged most of larp's committed memory out does not make a burst of new voices wait on those pages and miss the mixer's deadline. |
