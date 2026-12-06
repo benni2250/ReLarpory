@@ -8393,10 +8393,29 @@ impl<'a> Lower<'a> {
             "s_bfe_u32" | "s_bfe_i32" => {
                 // src1: offset in bits 0-4, width in bits 16-22.
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
-                let w = self.s.m.bin(c, Bin::LShr, b, k16);
-                let w = self.s.m.bin(c, Bin::And, w, k127);
-                (self.bfe(a, b, w, name == "s_bfe_i32"), None)
+                if host_amd()
+                    && let Some(kv) = self.s.m.int_value(b)
+                    && let w = ((kv as u32) >> 16) & 0x7F
+                    && w < 32
+                {
+                    let off = (kv as u32) & 0x1F;
+                    let op = if name == "s_bfe_i32" { 51 } else { 52 };
+                    let (wv, ov) = (self.s.m.i32(w), self.s.m.i32(off));
+                    let r = self.s.op(
+                        c,
+                        "tertiary.i32",
+                        Attr::ReadNone,
+                        self.s.t.i32,
+                        op,
+                        &[wv, ov, a],
+                    );
+                    (r, None)
+                } else {
+                    let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
+                    let w = self.s.m.bin(c, Bin::LShr, b, k16);
+                    let w = self.s.m.bin(c, Bin::And, w, k127);
+                    (self.bfe(a, b, w, name == "s_bfe_i32"), None)
+                }
             }
             "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
             | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" => {
@@ -12455,14 +12474,14 @@ impl<'a> Lower<'a> {
             }
             "v_max_i32" | "v_min_i32" | "v_max_u32" | "v_min_u32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let p = match name {
-                    "v_max_i32" => pred::SGT,
-                    "v_min_i32" => pred::SLT,
-                    "v_max_u32" => pred::IUGT,
-                    _ => pred::IULT,
+                let op = match name {
+                    "v_max_i32" => 37,
+                    "v_min_i32" => 38,
+                    "v_max_u32" => 39,
+                    _ => 40,
                 };
-                let t = self.s.m.cmp(c, p, a, b);
-                self.s.m.select(c, t, a, b)
+                self.s
+                    .op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, op, &[a, b])
             }
             "v_mul_hi_u32" | "v_mul_hi_i32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
@@ -12521,30 +12540,28 @@ impl<'a> Lower<'a> {
             "v_min3_i32" | "v_max3_i32" | "v_min3_u32" | "v_max3_u32" | "v_med3_i32"
             | "v_med3_u32" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let signed = name.ends_with("i32");
-                let (lt, gt) = if signed {
-                    (pred::SLT, pred::SGT)
+                let (min_op, max_op) = if name.ends_with("i32") {
+                    (38, 37)
                 } else {
-                    (pred::IULT, pred::IUGT)
+                    (40, 39)
                 };
-                let pick = |l: &mut Self, p, x, y| {
-                    let t = l.s.m.cmp(c, p, x, y);
-                    l.s.m.select(c, t, x, y)
+                let pick = |l: &mut Self, op, x, y| {
+                    l.s.op(c, "binary.i32", Attr::ReadNone, l.s.t.i32, op, &[x, y])
                 };
                 match &name[2..6] {
                     "min3" => {
-                        let t = pick(self, lt, a, b);
-                        pick(self, lt, t, d)
+                        let t = pick(self, min_op, a, b);
+                        pick(self, min_op, t, d)
                     }
                     "max3" => {
-                        let t = pick(self, gt, a, b);
-                        pick(self, gt, t, d)
+                        let t = pick(self, max_op, a, b);
+                        pick(self, max_op, t, d)
                     }
                     _ => {
-                        let lo = pick(self, lt, a, b);
-                        let hi = pick(self, gt, a, b);
-                        let t = pick(self, lt, hi, d);
-                        pick(self, gt, lo, t)
+                        let lo = pick(self, min_op, a, b);
+                        let hi = pick(self, max_op, a, b);
+                        let t = pick(self, min_op, hi, d);
+                        pick(self, max_op, lo, t)
                     }
                 }
             }
