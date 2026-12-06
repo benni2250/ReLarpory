@@ -474,6 +474,10 @@ pub(crate) struct State {
     /// Cached `(heap_key, staged_here)` for [`State::stage_lists`] so
     /// `stage::region_in` is checked once per bound heap instead of per stage.
     staged_heap: (usize, bool),
+    /// Per-list batched counters for `DRAWN` and `DISPATCHED` (flushed every 64
+    /// and on `clear`/`tables_done`/`drop`) to avoid cross-core atomic bouncing.
+    drawn_local: u64,
+    dispatched_local: u64,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -853,6 +857,7 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.flush_counts();
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -860,12 +865,43 @@ impl Drop for State {
 }
 
 impl State {
+    #[inline]
+    fn note_drawn(&mut self) {
+        self.drawn_local += 1;
+        if self.drawn_local >= 64 {
+            DRAWN.fetch_add(self.drawn_local, Ordering::Relaxed);
+            self.drawn_local = 0;
+        }
+    }
+
+    #[inline]
+    fn note_dispatched(&mut self) {
+        self.dispatched_local += 1;
+        if self.dispatched_local >= 64 {
+            DISPATCHED.fetch_add(self.dispatched_local, Ordering::Relaxed);
+            self.dispatched_local = 0;
+        }
+    }
+
+    #[inline]
+    fn flush_counts(&mut self) {
+        if self.drawn_local != 0 {
+            DRAWN.fetch_add(self.drawn_local, Ordering::Relaxed);
+            self.drawn_local = 0;
+        }
+        if self.dispatched_local != 0 {
+            DISPATCHED.fetch_add(self.dispatched_local, Ordering::Relaxed);
+            self.dispatched_local = 0;
+        }
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its lists and root views took, and what those slots
     /// show, are given back, not kept until the title resets the list.
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.flush_counts();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -2147,6 +2183,8 @@ impl State {
             host_heaps,
             heap_tables,
             staged_heap,
+            drawn_local,
+            dispatched_local,
             dynamic,
             held,
             live,
@@ -2209,6 +2247,14 @@ impl State {
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
         *staged_heap = (0, false);
+        if *drawn_local != 0 {
+            DRAWN.fetch_add(*drawn_local, Ordering::Relaxed);
+            *drawn_local = 0;
+        }
+        if *dispatched_local != 0 {
+            DISPATCHED.fetch_add(*dispatched_local, Ordering::Relaxed);
+            *dispatched_local = 0;
+        }
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -4057,7 +4103,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.note_dispatched();
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -4872,7 +4918,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.note_drawn();
             true
         } else {
             false
@@ -6287,7 +6333,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.note_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -6458,7 +6504,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.note_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -6690,9 +6736,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.note_dispatched();
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.note_drawn();
         }
         true
     }
@@ -6776,12 +6822,9 @@ fn split_report(frames: f64) {
 /// Where a compute pipeline's program takes the number of its first thread
 /// group (`larp_shader::emit::USER_GROUP_BASE`): the root parameter of
 /// its user data and the dword in it.
+#[inline]
 fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
-    let stage = p.stages.first().filter(|_| p.compute)?;
-    let (param, _) = stage.user_data?;
-    let base = RootType::Other(larp_shader::emit::USER_GROUP_BASE);
-    let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
-    Some((param, word.index))
+    p.group_base
 }
 
 /// The host command signature for one argument of `kind` with records

@@ -1387,7 +1387,22 @@ impl HostHeap {
     /// there. Counted.
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
-        FREED_SLOTS[0].fetch_add(1, Relaxed);
+        thread_local! {
+            static FREED_LOCAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        let n = FREED_LOCAL.with(|c| {
+            let v = c.get() + 1;
+            if v >= 256 {
+                c.set(0);
+                v
+            } else {
+                c.set(v);
+                0
+            }
+        });
+        if n != 0 {
+            FREED_SLOTS[0].fetch_add(n, Relaxed);
+        }
         if self.is_buffer_slot(index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
             self.mark_changed(index);
@@ -1402,13 +1417,32 @@ impl HostHeap {
             return;
         }
         // Counted: slots written with a placed texture view, and with a
-        // view of a texture object.
+        // view of a texture object (TLS-batched to avoid 8-core cache bouncing).
+        thread_local! {
+            static TEX_SLOTS_LOCAL: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0, 0]) };
+        }
         match view {
             Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
-                PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TEX_SLOTS_LOCAL.with(|c| {
+                    let mut v = c.get();
+                    v[0] += 1;
+                    if v[0] >= 256 {
+                        PLACED_TEXTURE_SLOTS.fetch_add(v[0], std::sync::atomic::Ordering::Relaxed);
+                        v[0] = 0;
+                    }
+                    c.set(v);
+                });
             }
             Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
-                OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TEX_SLOTS_LOCAL.with(|c| {
+                    let mut v = c.get();
+                    v[1] += 1;
+                    if v[1] >= 256 {
+                        OBJECT_TEXTURE_SLOTS.fetch_add(v[1], std::sync::atomic::Ordering::Relaxed);
+                        v[1] = 0;
+                    }
+                    c.set(v);
+                });
             }
             _ => {}
         }
