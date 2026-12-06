@@ -120,11 +120,13 @@ pub(crate) fn srv(
         // By element (a device without byte offset views, AMD RDNA 2 among them): a view that
         // ends past the buffer's first 4 GiB is one Microsoft's runtime does not take (see the
         // module notes); on such a device it removed the device or left a view that faulted.
-        // It is made a null view instead, said once.
+        // It is made a null view instead, said once. Not under Wine: vkd3d-proton takes a view
+        // by element anywhere in the buffer (module notes), so it is made as before there.
+        // (From iceboerg00/larp-amd 05e41403.)
         // SAFETY: the caller's view is a buffer's.
         let view = unsafe { desc.Anonymous.Buffer };
         let end = (view.FirstElement + u64::from(view.NumElements)).saturating_mul(element);
-        if element > 0 && end > LIMIT {
+        if element > 0 && end > LIMIT && !crate::host::on_wine() {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
@@ -136,7 +138,7 @@ pub(crate) fn srv(
                 );
             });
             // SAFETY: a null view of the same kind into a slot of a heap of ours.
-            unsafe { device.CreateShaderResourceView(None, Some(desc), at) };
+            unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(desc), at) };
             crate::shows::wrote(at, None, "as a null buffer view");
             return;
         }
