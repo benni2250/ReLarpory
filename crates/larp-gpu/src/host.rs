@@ -863,10 +863,7 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
-    let finished = finished();
-    bury(finished);
-    crate::shadow::trim_uploads(finished, now);
-    crate::heapfeed::trim_uploads(finished, now);
+    bury(finished());
 }
 
 /// The number of the last submission finished (waited for, or landed).
