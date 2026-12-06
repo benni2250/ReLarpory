@@ -5351,13 +5351,27 @@ impl<'a> Lower<'a> {
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
         let median = self.binary(35, lo, t);
-        let least = self.binary(36, lo, third);
-        let nan_a = self.is_nan_f32(a);
-        let nan_b = self.is_nan_f32(b);
-        let nan_3 = self.is_nan_f32(third);
-        let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
-        let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
-        self.s.m.select(c, nan, least, median)
+        // When an operand is provably finite (`bounded`), it cannot be NaN: skip its
+        // NaN check, and if all 3 are non-NaN return `median` directly (1 HW `v_med3_f32`).
+        let mut nan_check: Option<V> = None;
+        let check_nan = super::rdna_float() & super::rdna::MED3 != 0;
+        for &op in &[a, b, third] {
+            if check_nan && self.s.m.bounded(op, 12).is_some() {
+                continue;
+            }
+            let is_n = self.is_nan_f32(op);
+            nan_check = Some(match nan_check {
+                None => is_n,
+                Some(prev) => self.s.m.bin(c, Bin::Or, prev, is_n),
+            });
+        }
+        match nan_check {
+            None => median,
+            Some(nan) => {
+                let least = self.binary(36, lo, third);
+                self.s.m.select(c, nan, least, median)
+            }
+        }
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -5448,7 +5462,7 @@ impl<'a> Lower<'a> {
         if rf & super::rdna::LEGACY != 0 {
             fa = self.s.m.bounded(a, 12).is_some();
             fb = self.s.m.bounded(b, 12).is_some();
-            let not_zero = |x: V| self.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+            let not_zero = |x: V| self.s.m.bounded_nonzero(x, 12);
             if (fa && fb) || not_zero(a) || not_zero(b) {
                 return (true, fa, fb);
             }
