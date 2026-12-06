@@ -8448,16 +8448,32 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    // What the submission's shaders wrote (and any prior compare's
+                    // hash buffer updates on this queue), scoped to the compared
+                    // buffers instead of a global NULL UAV barrier.
+                    let mut compared_ranges = Vec::new();
+                    let mut every = true;
+                    let mut seen_uav: Vec<usize> = Vec::new();
+                    let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                    let mut push_uav = |res: &ID3D12Resource| {
+                        let ptr = res.as_raw() as usize;
+                        if !seen_uav.contains(&ptr) {
+                            seen_uav.push(ptr);
+                            uav_barriers.push(uav_barrier_for(res));
+                        }
+                    };
+                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                        let Some((_, Some(before), size)) = r.shadow.card_sides() else {
+                            every = false;
+                            continue;
+                        };
+                        push_uav(&r.shadow.buffer);
+                        push_uav(&before);
+                        compared_ranges.push((r, before, size));
+                    }
+                    if !uav_barriers.is_empty() {
+                        list.ResourceBarrier(&uav_barriers);
+                    }
                     if flown
                         && let Some(inflight) = &work.inflight
                         && let Some((fused_root, fused_pso)) = &inflight.fused
@@ -8470,17 +8486,12 @@ impl Host {
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(4, inflight.table.0.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(5, inflight.fetched.0.GetGPUVirtualAddress());
-                        let mut every = true;
-                        for r in plan.ranges.iter().filter(|r| r.compared) {
-                            let Some((_, Some(before), size)) = r.shadow.card_sides() else {
-                                every = false;
-                                continue;
-                            };
+                        for (r, before, size) in &compared_ranges {
                             let groups = r.span.pieces.clamp(1, 65535);
                             let constants = [
                                 r.span.first,
                                 r.span.skew,
-                                size as u32,
+                                *size as u32,
                                 r.span.pieces,
                                 r.at * 4,
                                 inflight.landed,
@@ -8499,12 +8510,9 @@ impl Host {
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(&work.pso);
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        for r in plan.ranges.iter().filter(|r| r.compared) {
-                            let Some((_, Some(before), size)) = r.shadow.card_sides() else {
-                                continue;
-                            };
+                        for (r, before, size) in &compared_ranges {
                             let store = flown;
-                            let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
+                            let constants = [r.span.first, r.span.skew, *size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
                             list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                             list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                             list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
@@ -8515,29 +8523,16 @@ impl Host {
                         // every compare of the list, the pieces they flagged go
                         // to slots in the PC's memory.
                         if flown && let Some(inflight) = &work.inflight {
-                            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                        pResource: std::mem::ManuallyDrop::new(None),
-                                    }),
-                                },
-                            }]);
+                            list.ResourceBarrier(&[uav_barrier_for(&work.differs.0)]);
                             list.SetComputeRootSignature(&inflight.root);
                             list.SetPipelineState(&inflight.pso);
                             list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
                             list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
                             list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
-                            let mut every = true;
-                            for r in plan.ranges.iter().filter(|r| r.compared) {
-                                let Some((_, Some(_), size)) = r.shadow.card_sides() else {
-                                    every = false;
-                                    continue;
-                                };
+                            for (r, _, size) in &compared_ranges {
                                 let groups = r.span.pieces.clamp(1, 65535);
                                 let constants =
-                                    [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, inflight.landed, inflight.fetched.2, groups];
+                                    [r.span.first, r.span.skew, *size as u32, r.span.pieces, r.at * 4, inflight.landed, inflight.fetched.2, groups];
                                 list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
                                 list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                                 list.Dispatch(groups, 1, 1);
@@ -14713,6 +14708,21 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+/// A targeted UAV barrier for `resource` (borrowed pointer; the barrier
+/// never releases it, same as [`transition`]).
+fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
 }
 
 pub(crate) fn transition(
