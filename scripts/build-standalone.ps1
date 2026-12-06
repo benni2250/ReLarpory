@@ -4,6 +4,8 @@
     ready-to-run folder with zero dependency on any other Larp package.
 
 .DESCRIPTION
+    0. Verifies that Rust (rustup / cargo) is installed, prompting to install
+       from https://rustup.rs/ if missing (skipped with -SkipBuild).
     1. Ensures dxc.exe is available (Windows SDK, PATH, or auto-fetched from
        Microsoft DirectXShaderCompiler) so cargo compiles shaders\replace\*.hlsl.
     2. Builds `ReLarpory.exe` in release mode (`cargo build --locked --release -p larp`).
@@ -68,6 +70,39 @@ function Expand-ZipEntry {
         [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $DestPath, $true)
     } finally {
         $zip.Dispose()
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 0. Verify Rust (rustup / cargo) is installed before starting a source build
+# ---------------------------------------------------------------------------
+if (-not $SkipBuild) {
+    $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+    if ((Test-Path $cargoBin) -and ($env:PATH -notlike "*$cargoBin*")) {
+        $env:PATH = "$cargoBin;$env:PATH"
+    }
+    $hasRustup = [bool](Get-Command rustup -ErrorAction SilentlyContinue)
+    $hasCargo  = [bool](Get-Command cargo  -ErrorAction SilentlyContinue)
+    if (-not $hasRustup -or -not $hasCargo) {
+        Write-Host ''
+        Write-Host 'ERROR: Rust (rustup / cargo) is not installed or not on PATH.' -ForegroundColor Red
+        Write-Host 'ReLarpory requires the Rust toolchain to build from source.'
+        Write-Host ''
+        Write-Host 'Please install Rust via rustup from:'
+        Write-Host '  https://rustup.rs/' -ForegroundColor Cyan
+        Write-Host ''
+        Write-Host 'After installing, close and reopen your terminal, then run build.cmd again.'
+        if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+            try {
+                $ans = Read-Host 'Open https://rustup.rs/ in your browser now? [Y/n]'
+                if ([string]::IsNullOrWhiteSpace($ans) -or $ans -match '^[Yy]') {
+                    Start-Process 'https://rustup.rs/'
+                }
+            } catch {
+                # Non-interactive host; exit cleanly with the URL printed above.
+            }
+        }
+        exit 1
     }
 }
 

@@ -6,9 +6,19 @@
 
 ## 1. Prerequisites & Folder Layout
 
+### Running a Prebuilt Release
 To run the game, you need **two things**:
 1. **Your unpacked game folder** containing `game_scarlett_master.exe`, the `.rpf` archives (`appdata0.rpf`, `common.rpf`, `levels.rpf`, etc.), and `data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes).
-2. **The full Larp runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`, and `bin\SDL3.dll`).
+2. **The full Larp / ReLarpory runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`, and `bin\SDL3.dll` — generated automatically if you build with `build.cmd`).
+
+### Building from Source (Required for `build.cmd`)
+If you are compiling ReLarpory yourself via `build.cmd` (or `scripts\build-standalone.ps1`), install these prerequisites first:
+1. **Rust via `rustup`** — download and install from **[https://rustup.rs/](https://rustup.rs/)** (installs both `rustup` and `cargo`; `build.cmd` checks for `rustup` and will prompt you to install it if missing).
+2. **Visual Studio 2022 C++ Build Tools** (Desktop development with C++ workload).
+3. **Windows 10/11 SDK** *(optional for `dxc.exe` — `build.cmd` auto-downloads Microsoft's `dxc.exe` if no Windows SDK is found)*.
+4. **Git** (to clone the repository).
+
+*(After installing `rustup`, close and reopen your terminal before running `.\build.cmd`.)*
 
 > [!WARNING]
 > **Do not run `larp.exe` in an empty folder!**

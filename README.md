@@ -17,11 +17,11 @@ Measured on **AMD Radeon RX 7900 XT (20 GB) + Ryzen 9 7900X** at **3440×1440 Ho
 
 | Area | ReLarpory Result |
 |---|---|
-| **GPU pipeline wait** | **`0.00 ms` median (`0.03–0.06 ms` avg)** via inline graphics uploads, fused `CARD_COMPARE_AND_FETCH`, async 5s sweeps, and targeted RT/`card_before` UAV barriers |
-| **Heavy-scene submit CPU (`>9k` draws)** | **`8.30 ms` `preparing`** (`0.76 ms`/1k draws, down `-16.6%` before the latest lock-free `HostHeap`/`List.state`/`watch` pass) |
-| **World gameplay framerate** | **`46.0 FPS` med** (3k–6k draws) · **`37.3–37.9 FPS`** (6k–9k draws) · **`31.5 FPS` med** (`>9k–11k` draws) |
-| **Process RAM footprint** | **`9.1–10.7 GB` flat** (`~1,020 MB` host copies, `0 MB` snapshots) with placed-view & ownerless-view leak fixes |
-| **Warm startup & stability** | **`~12 s`** to load 89,458 cached PSOs (`0` rebuilt) · **`0` crashes**, **`0` runtime errors**, decoupled XMA/mixer audio |
+| **GPU pipeline wait** | **`0.00 ms` median (`0.00 ms` avg across all world play, `0.01 ms` avg at 6k–9k)** via inline graphics uploads, fused `CARD_COMPARE_AND_FETCH`, async 5s sweeps, and targeted RT/`card_before` UAV barriers |
+| **Submit-thread CPU (`preparing`)** | **`5.90 ms`** at 6k–9k draws (`0.78 ms`/1k, down `-10.9%` from `6.62 ms`) · **`0.74 ms`/1k draws** at `>9k` (`8.40 ms` at `11,036` draws) |
+| **World gameplay framerate & pacing** | **`46.0 FPS` med** (3k–6k draws) · **`37.9 FPS` med** (6k–9k draws, `dmed 1.40 ms`) · **`31.5 FPS` med** (`>9k–11k` draws) |
+| **Process RAM footprint** | **`9.2–10.8 GB` flat** (`~1,020 MB` host copies, `0 MB` snapshots) with placed-view & ownerless-view leak fixes |
+| **Warm startup & stability** | **`10.8 s`** to load 89,458 cached PSOs (`0` rebuilt) · **`0` world drops**, **`0` crashes**, **`0` runtime errors**, decoupled XMA/mixer audio |
 
 ---
 
@@ -71,9 +71,10 @@ cd ReLarpory
 ```
 
 `build.cmd` ([`scripts/build-standalone.ps1`](scripts/build-standalone.ps1)) automatically:
-1. Locates or downloads Microsoft `dxc.exe` and builds `ReLarpory.exe` + all compiled replacement shaders (`shaders\replace\*.hlsl` → `bin\shader-replace\*.dxil`).
-2. Fetches and caches the official public runtime redistributables into `target\runtime-deps\` (**DirectX 12 Agility SDK 1.620.2**, **SDL3 3.4.20**, **AMD FidelityFX SDK / FSR 4.1.2**; pass `-WithDlss` for NVIDIA DLSS, `-Zip` to also create a standalone zip).
-3. Outputs a complete, ready-to-run folder in **`..\ReLarpory-Play\`** (next to the cloned repo, outside `.larp-root` so `cache\` and `data\` work immediately).
+1. Checks that **Rust (`rustup` / `cargo`)** is installed (prompting to install it from [https://rustup.rs/](https://rustup.rs/) if missing).
+2. Locates or downloads Microsoft `dxc.exe` and builds `ReLarpory.exe` + all compiled replacement shaders (`shaders\replace\*.hlsl` → `bin\shader-replace\*.dxil`).
+3. Fetches and caches the official public runtime redistributables into `target\runtime-deps\` (**DirectX 12 Agility SDK 1.620.2**, **SDL3 3.4.20**, **AMD FidelityFX SDK / FSR 4.1.2**; pass `-WithDlss` for NVIDIA DLSS, `-Zip` to also create a standalone zip).
+4. Outputs a complete, ready-to-run folder in **`..\ReLarpory-Play\`** (next to the cloned repo, outside `.larp-root` so `cache\` and `data\` work immediately).
 
 ---
 
@@ -147,7 +148,7 @@ Features ported from **Darner** (`GPL-3.0-or-later`) and community patches into 
 
 ## Building from Source
 
-Requirements: Windows 10/11 x64, Rust (`1.98+` or latest `stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
+Requirements: Windows 10/11 x64, **Rust via `rustup`** ([https://rustup.rs/](https://rustup.rs/), `1.98+` or latest `stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`, or auto-fetched by `build.cmd`).
 
 For a complete standalone package (including compiled replacement shaders and runtime DLLs), run `.\build.cmd`. To build only the executable:
 
