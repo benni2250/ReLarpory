@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, Target, When};
+use larp_game::settings::{Page, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use super::{Pick, QUEUED, State, file, save, state};
@@ -227,16 +227,6 @@ fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
-    if def.target == Target::Upscaler
-        && s.live
-        && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")
-        && taa.wanted.is_none()
-        && taa.running.is_none()
-        && taa.env.is_none()
-    {
-        taa.queued = Some(None);
-        QUEUED.store(true, std::sync::atomic::Ordering::Release);
-    }
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.
