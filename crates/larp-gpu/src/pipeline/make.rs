@@ -155,13 +155,13 @@ impl Pending {
         // In resident mode an existing blob must still become a live D3D12
         // object during warmup, including for a quad-mask variant.
         let compute = self.computes();
-        // A quad mask variant is kept once made, under a commit headroom
-        // guard: the runs list a few hundred (`super::created::note_quad`)
-        // and make them while the title is held; released there, each was
-        // made again at its first draw, and drawn whole with its base
-        // pipeline until then ([`ready`]), which shows (dithered clouds
-        // flickering).
-        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        // Opt-in startup residency for quad mask variants (`LARP_QUAD_PREWARM=1`):
+        // materializing all ~620 variants during warmup adds minutes on AMD
+        // drivers and ~1.5 GiB RAM; by default they stay on disk until first
+        // draw (which falls back to the base pipeline without blocking the frame).
+        let keep_quad = !compute
+            && quad_prewarm_enabled()
+            && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         let keep_resident = compute || keep_quad || keep_graphics_pipelines();
         let warming = self.needs_blob_only(keep_resident);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
@@ -353,9 +353,18 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
-/// Whether a quad mask variant is kept resident once made: yes, unless the
-/// Windows commit headroom fell below the commit floor
-/// ([`refresh_drawn_commit_guard`]).
+fn quad_prewarm_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_QUAD_PREWARM")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// Whether a quad mask variant is kept resident once made when
+/// `LARP_QUAD_PREWARM=1` is enabled, unless Windows commit headroom fell
+/// below the commit floor ([`refresh_drawn_commit_guard`]).
 fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
     is_quad_variant && !commit_low
 }
