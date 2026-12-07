@@ -80,7 +80,7 @@ impl Sony {
 pub(super) type Trigger = [u8; 11];
 
 /// The latest effect on each trigger. Zero mode means no active effect.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Triggers {
     pub left: Trigger,
     pub right: Trigger,
